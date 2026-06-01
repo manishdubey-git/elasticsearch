@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.transform.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.master.AcknowledgedRequest;
 import org.elasticsearch.action.support.tasks.BaseTasksResponse;
@@ -38,19 +39,32 @@ public class StartTransformAction extends ActionType<StartTransformAction.Respon
 
     public static class Request extends AcknowledgedRequest<Request> {
 
+        private static final TransportVersion TRANSFORM_START_INITIAL_DELAY = TransportVersion.fromName("transform_start_initial_delay");
+
         private final String id;
         private final Instant from;
+        private final TimeValue initialDelay;
 
         public Request(String id, Instant from, TimeValue timeout) {
+            this(id, from, null, timeout);
+        }
+
+        public Request(String id, Instant from, TimeValue initialDelay, TimeValue timeout) {
             super(TRAPPY_IMPLICIT_DEFAULT_MASTER_NODE_TIMEOUT, timeout);
             this.id = ExceptionsHelper.requireNonNull(id, TransformField.ID.getPreferredName());
             this.from = from;
+            this.initialDelay = initialDelay;
         }
 
         public Request(StreamInput in) throws IOException {
             super(in);
             id = in.readString();
             from = in.readOptionalInstant();
+            if (in.getTransportVersion().supports(TRANSFORM_START_INITIAL_DELAY)) {
+                initialDelay = in.readOptionalTimeValue();
+            } else {
+                initialDelay = null;
+            }
         }
 
         public String getId() {
@@ -61,17 +75,24 @@ public class StartTransformAction extends ActionType<StartTransformAction.Respon
             return from;
         }
 
+        public TimeValue getInitialDelay() {
+            return initialDelay;
+        }
+
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             super.writeTo(out);
             out.writeString(id);
             out.writeOptionalInstant(from);
+            if (out.getTransportVersion().supports(TRANSFORM_START_INITIAL_DELAY)) {
+                out.writeOptionalTimeValue(initialDelay);
+            }
         }
 
         @Override
         public int hashCode() {
             // the base class does not implement hashCode, therefore we need to hash timeout ourselves
-            return Objects.hash(ackTimeout(), id, from);
+            return Objects.hash(ackTimeout(), id, from, initialDelay);
         }
 
         @Override
@@ -84,7 +105,10 @@ public class StartTransformAction extends ActionType<StartTransformAction.Respon
             }
             Request other = (Request) obj;
             // the base class does not implement equals, therefore we need to check timeout ourselves
-            return Objects.equals(id, other.id) && Objects.equals(from, other.from) && ackTimeout().equals(other.ackTimeout());
+            return Objects.equals(id, other.id)
+                && Objects.equals(from, other.from)
+                && Objects.equals(initialDelay, other.initialDelay)
+                && ackTimeout().equals(other.ackTimeout());
         }
 
         @Override
