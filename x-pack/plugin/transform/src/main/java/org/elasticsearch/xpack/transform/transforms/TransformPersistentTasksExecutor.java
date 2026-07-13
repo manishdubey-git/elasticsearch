@@ -234,7 +234,8 @@ public class TransformPersistentTasksExecutor extends PersistentTasksExecutor<Tr
             .setClusterService(clusterService)
             .setIndexNameExpressionResolver(resolver)
             .setTransformExtension(transformExtension)
-            .setTransformServices(transformServices);
+            .setTransformServices(transformServices)
+            .setInitialDelay(params.getInitialDelay());
 
         final SetOnce<TransformState> stateHolder = new SetOnce<>();
 
