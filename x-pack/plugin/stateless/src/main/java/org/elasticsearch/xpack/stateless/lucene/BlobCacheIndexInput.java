@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.lucene;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -74,6 +75,12 @@ public final class BlobCacheIndexInput extends BlobCacheBufferedIndexInput imple
         long offset
     ) {
         this(name, context, cacheFileReader, releasable, length, offset, null);
+    }
+
+    private void checkMergeReadAborted() throws IOException {
+        if (cacheFileReader.isMergeReadAborted() && context.context() == IOContext.Context.MERGE) {
+            throw new MergePolicy.MergeAbortedException("shard is closing");
+        }
     }
 
     @Override
@@ -171,12 +178,14 @@ public final class BlobCacheIndexInput extends BlobCacheBufferedIndexInput imple
 
     @Override
     public boolean withMemorySegmentSlice(long offset, long length, CheckedConsumer<MemorySegment, IOException> action) throws IOException {
+        checkMergeReadAborted();
         return cacheFileReader.withMemorySegmentSlice(this.offset + offset, Math.toIntExact(length), action);
     }
 
     @Override
     public boolean withMemorySegmentSlices(long[] offsets, int length, int count, CheckedConsumer<MemorySegment[], IOException> action)
         throws IOException {
+        checkMergeReadAborted();
         if (DirectAccessInput.checkSlicesArgs(offsets, count)) {
             return false;
         }
@@ -197,6 +206,7 @@ public final class BlobCacheIndexInput extends BlobCacheBufferedIndexInput imple
 
     @Override
     protected void readInternal(ByteBuffer b) throws IOException {
+        checkMergeReadAborted();
         try {
             doReadInternal(b);
         } catch (Exception e) {
@@ -260,6 +270,7 @@ public final class BlobCacheIndexInput extends BlobCacheBufferedIndexInput imple
     }
 
     private void readInternalSlow(ByteBuffer b, long position, int length) throws Exception {
+        checkMergeReadAborted();
         cacheFileReader.read(
             this,
             b,
