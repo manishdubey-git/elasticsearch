@@ -6,6 +6,8 @@
  */
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
@@ -17,13 +19,17 @@ import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.is;
 
-public class ILMHistoryManagedTemplateUpgradeIT extends AbstractUpgradeTestCase {
+public class SLMHistoryManagedTemplateUpgradeIT extends AbstractXPackRollingUpgradeTestCase {
+
+    public SLMHistoryManagedTemplateUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     @SuppressWarnings("unchecked")
     public void testEnsureHistoryManagedTemplateIsInstalledOnUpgradedVersion() throws Exception {
-        if (CLUSTER_TYPE.equals(ClusterType.UPGRADED)) {
+        if (isUpgradedCluster()) {
             assertBusy(() -> {
-                Request request = new Request("GET", "/_index_template/ilm-history-7");
+                Request request = new Request("GET", "/_index_template/.slm-history-7");
                 try {
                     Response response = client().performRequest(request);
                     Map<String, Object> responseMap = entityAsMap(response);
@@ -31,8 +37,8 @@ public class ILMHistoryManagedTemplateUpgradeIT extends AbstractUpgradeTestCase 
 
                     List<Map<String, Object>> indexTemplates = (List<Map<String, Object>>) responseMap.get("index_templates");
                     assertThat(indexTemplates.size(), is(1));
-                    assertThat(ObjectPath.evaluate(indexTemplates.get(0), "name"), is("ilm-history-7"));
-                    assertThat(ObjectPath.evaluate(indexTemplates.get(0), "index_template.index_patterns"), is(List.of("ilm-history-7*")));
+                    assertThat(ObjectPath.evaluate(indexTemplates.get(0), "name"), is(".slm-history-7"));
+                    assertThat(ObjectPath.evaluate(indexTemplates.get(0), "index_template.index_patterns"), is(List.of(".slm-history-7*")));
                 } catch (ResponseException e) {
                     // Not found is fine
                     assertThat(

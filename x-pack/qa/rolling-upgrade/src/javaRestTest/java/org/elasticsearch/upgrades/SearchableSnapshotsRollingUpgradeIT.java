@@ -7,6 +7,8 @@
 
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.apache.http.client.methods.HttpDelete;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
@@ -25,6 +27,7 @@ import org.hamcrest.Matcher;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.xcontent.support.XContentMapValues.extractValue;
@@ -32,7 +35,11 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.notNullValue;
 
-public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase {
+public class SearchableSnapshotsRollingUpgradeIT extends AbstractXPackRollingUpgradeTestCase {
+
+    public SearchableSnapshotsRollingUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     public enum Storage {
 
@@ -57,7 +64,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
     public void testMountPartialCopyAndRecoversCorrectly() throws Exception {
         final Storage storage = Storage.SHARED_CACHE;
 
-        if (CLUSTER_TYPE.equals(ClusterType.UPGRADED)) {
+        if (isUpgradedCluster()) {
             assertBusy(() -> {
                 Map<String, Object> settings = getIndexSettingsAsMap("mounted_index_shared_cache");
                 assertThat(
@@ -79,7 +86,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
         final String snapshot = "snapshot_" + suffix;
         final String index = "mounted_index_" + suffix;
 
-        if (CLUSTER_TYPE.equals(ClusterType.OLD)) {
+        if (isOldCluster()) {
             registerRepository(repository, FsRepository.TYPE, true, repositorySettings(repository));
 
             final String originalIndex = "logs_" + suffix;
@@ -95,7 +102,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
                 originalIndex,
                 index,
                 storage,
-                UPGRADE_FROM_VERSION
+                getOldClusterVersion()
             );
             mountSnapshot(repository, snapshot, originalIndex, index, storage, Settings.EMPTY);
         }
@@ -103,7 +110,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
         ensureGreen(index);
         assertHitCount(index, equalTo(numberOfDocs));
 
-        if (CLUSTER_TYPE.equals(ClusterType.UPGRADED)) {
+        if (isUpgradedCluster()) {
             deleteIndex(index);
             deleteSnapshot(repository, snapshot);
             deleteRepository(repository);
@@ -137,7 +144,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
             indices[i] = "index_" + i;
         }
 
-        if (CLUSTER_TYPE.equals(ClusterType.OLD)) {
+        if (isOldCluster()) {
             registerRepository(repository, FsRepository.TYPE, true, repositorySettings(repository));
 
             // snapshots must be created from indices on the lowest version, otherwise we won't be able
@@ -150,20 +157,20 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
                 deleteIndex(indices[i]);
             }
 
-        } else if (CLUSTER_TYPE.equals(ClusterType.MIXED)) {
-            final int numberOfNodes = 3;
+        } else if (isMixedCluster()) {
+            final int numberOfNodes = NODE_NUM;
             waitForNodes(numberOfNodes);
 
             final Map<String, String> nodesIdsAndVersions = nodesVersions();
             assertThat("Cluster should have 3 nodes", nodesIdsAndVersions.size(), equalTo(numberOfNodes));
 
-            final var newVersionNodes = nodesIdsAndVersions.entrySet()
+            final Set<String> newVersionNodes = nodesIdsAndVersions.entrySet()
                 .stream()
                 .filter(node -> isOriginalCluster(node.getValue()) == false)
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toSet());
 
-            final var originalVersionNodes = nodesIdsAndVersions.entrySet()
+            final Set<String> originalVersionNodes = nodesIdsAndVersions.entrySet()
                 .stream()
                 .filter(node -> isOriginalCluster(node.getValue()))
                 .map(Map.Entry::getKey)
@@ -172,7 +179,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
             final String nodeIdWithOriginalVersion = randomFrom(originalVersionNodes);
 
             // We may not have upgraded nodes, if we are running these test on the same version (original == current)
-            final var upgradedVersionNodes = newVersionNodes.isEmpty() ? originalVersionNodes : newVersionNodes;
+            final Set<String> upgradedVersionNodes = newVersionNodes.isEmpty() ? originalVersionNodes : newVersionNodes;
             final String nodeIdWithUpgradedVersion = randomValueOtherThan(
                 nodeIdWithOriginalVersion,
                 () -> randomFrom(upgradedVersionNodes)
@@ -188,7 +195,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
                 index,
                 storage,
                 nodeIdWithOriginalVersion,
-                UPGRADE_FROM_VERSION
+                getOldClusterVersion()
             );
             mountSnapshot(
                 repository,
@@ -267,7 +274,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
                 index,
                 storage,
                 nodeIdWithOriginalVersion,
-                UPGRADE_FROM_VERSION
+                getOldClusterVersion()
             );
             mountSnapshot(
                 repository,
@@ -304,7 +311,7 @@ public class SearchableSnapshotsRollingUpgradeIT extends AbstractUpgradeTestCase
             );
             assertThat(tierPreference, equalTo("data_content,data_hot"));
 
-        } else if (CLUSTER_TYPE.equals(ClusterType.UPGRADED)) {
+        } else if (isUpgradedCluster()) {
             for (String snapshot : snapshots) {
                 deleteSnapshot(repository, snapshot);
             }

@@ -7,6 +7,8 @@
 
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.elasticsearch.Version;
 import org.elasticsearch.client.Node;
 import org.elasticsearch.client.Request;
@@ -33,12 +35,16 @@ import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
-public class SystemIndicesUpgradeIT extends AbstractUpgradeTestCase {
+public class SystemIndicesUpgradeIT extends AbstractXPackRollingUpgradeTestCase {
     private static final Logger log = LogManager.getLogger(SystemIndicesUpgradeIT.class);
     private static final String BASIC_AUTH_VALUE = basicAuthHeaderValue(
         "test_user",
         new SecureString(SecuritySettingsSourceField.TEST_PASSWORD)
     );
+
+    public SystemIndicesUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     @Override
     protected Settings restAdminSettings() {
@@ -52,13 +58,13 @@ public class SystemIndicesUpgradeIT extends AbstractUpgradeTestCase {
     public void testUpgradeSystemIndexAndDataStream() throws Exception {
         String dataStreamName = ".fleet-actions-results";
         String indexName = ".fleet-actions";
-        if (CLUSTER_TYPE == AbstractUpgradeTestCase.ClusterType.OLD) {
+        if (isOldCluster()) {
             addDataTo(dataStreamName);
             addDataTo(indexName);
             verifyDataStream(dataStreamName);
             verifyAccessToIndex(dataStreamName);
             verifyAccessToIndex(indexName);
-        } else if (CLUSTER_TYPE == AbstractUpgradeTestCase.ClusterType.UPGRADED) {
+        } else if (isUpgradedCluster()) {
             upgradeSystemIndices();
             verifyDataStream(dataStreamName);
             verifyIndex(indexName);
@@ -123,7 +129,7 @@ public class SystemIndicesUpgradeIT extends AbstractUpgradeTestCase {
         createUser(upgradeUser, upgradeUserPassword, "upgrade_role");
 
         try (RestClient upgradeUserClient = getClient(upgradeUser, upgradeUserPassword)) {
-            boolean upgradeRequired = Version.fromString(UPGRADE_FROM_VERSION).before(SystemIndices.NO_UPGRADE_REQUIRED_VERSION);
+            boolean upgradeRequired = Version.fromString(getOldClusterVersion()).before(SystemIndices.NO_UPGRADE_REQUIRED_VERSION);
             String expectedStatus = (upgradeRequired) ? "MIGRATION_NEEDED" : "NO_MIGRATION_NEEDED";
 
             assertThat(

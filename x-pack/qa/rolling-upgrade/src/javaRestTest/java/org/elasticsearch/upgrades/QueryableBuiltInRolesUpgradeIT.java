@@ -7,6 +7,8 @@
 
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.apache.http.client.methods.HttpGet;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
@@ -28,10 +30,14 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
-public class QueryableBuiltInRolesUpgradeIT extends AbstractUpgradeTestCase {
+public class QueryableBuiltInRolesUpgradeIT extends AbstractXPackRollingUpgradeTestCase {
 
     private static final String QUERYABLE_BUILT_IN_ROLES_NODE_FEATURE = "security.queryable_built_in_roles";
     public static final String INDEX_METADATA_QUERYABLE_BUILT_IN_ROLES_DIGEST = "queryable_built_in_roles_digest";
+
+    public QueryableBuiltInRolesUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     @Before
     public void initializeReservedRolesStore() {
@@ -42,7 +48,7 @@ public class QueryableBuiltInRolesUpgradeIT extends AbstractUpgradeTestCase {
      * Test upgrades from an older cluster versions that do not support queryable built-in roles feature.
      */
     public void testBuiltInRolesSyncedOnClusterUpgrade() throws Exception {
-        final int numberOfNodes = 3; // defined in build.gradle
+        final int numberOfNodes = NODE_NUM;
         waitForNodes(numberOfNodes);
 
         final Set<TestNodeInfo> nodes = collectNodeInfos(adminClient());
@@ -60,17 +66,14 @@ public class QueryableBuiltInRolesUpgradeIT extends AbstractUpgradeTestCase {
             newVersionNodes.stream().allMatch(info -> info.supportsFeature(QUERYABLE_BUILT_IN_ROLES_NODE_FEATURE))
         );
 
-        switch (CLUSTER_TYPE) {
-            case OLD, MIXED -> {
-                // none of the old version nodes should support the queryable feature,
-                // hence the built-in roles should not exist in the security index
-                // in the mixed version cluster we do not attempt to sync the built-in roles
-                assertBuiltInRolesNotIndexed();
-            }
-            case UPGRADED -> {
-                // the built-in roles should be synced after the upgrade
-                assertBusy(() -> assertBuiltInRolesIndexed(ReservedRolesStore.names()), 45, TimeUnit.SECONDS);
-            }
+        if (isOldCluster() || isMixedCluster()) {
+            // none of the old version nodes should support the queryable feature,
+            // hence the built-in roles should not exist in the security index
+            // in the mixed version cluster we do not attempt to sync the built-in roles
+            assertBuiltInRolesNotIndexed();
+        } else if (isUpgradedCluster()) {
+            // the built-in roles should be synced after the upgrade
+            assertBusy(() -> assertBuiltInRolesIndexed(ReservedRolesStore.names()), 45, TimeUnit.SECONDS);
         }
     }
 

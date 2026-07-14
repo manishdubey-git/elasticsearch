@@ -6,6 +6,8 @@
  */
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.apache.http.HttpHost;
 import org.apache.http.client.methods.HttpGet;
 import org.elasticsearch.Build;
@@ -20,10 +22,13 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.XContentTestUtils;
-import org.elasticsearch.test.rest.ESRestTestCase;
+import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ObjectPath;
-import org.elasticsearch.xpack.test.SecuritySettingsSourceField;
 import org.junit.Before;
+import org.junit.ClassRule;
+import org.junit.rules.RuleChain;
+import org.junit.rules.TemporaryFolder;
+import org.junit.rules.TestRule;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -39,23 +44,31 @@ import static org.elasticsearch.common.xcontent.support.XContentMapValues.extrac
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 
-public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
+/**
+ * Base class for x-pack rolling upgrade tests running against the parameterized rolling upgrade
+ * cluster harness ({@link ParameterizedRollingUpgradeTestCase}). It replaces the previous
+ * {@code AbstractUpgradeTestCase}, which relied on Gradle chaining separate old/mixed/upgraded
+ * cluster test tasks and reading the cluster state from system properties.
+ */
+public abstract class AbstractXPackRollingUpgradeTestCase extends ParameterizedRollingUpgradeTestCase {
 
-    private static final String BASIC_AUTH_VALUE = basicAuthHeaderValue(
-        "test_user",
-        new SecureString(SecuritySettingsSourceField.TEST_PASSWORD)
-    );
+    private static final TemporaryFolder repoDirectory = new TemporaryFolder();
 
-    protected static final String UPGRADE_FROM_VERSION = System.getProperty("tests.upgrade_from_version");
-    protected static final boolean FIRST_MIXED_ROUND = Booleans.parseBoolean(System.getProperty("tests.first_round", "false"));
-    protected static final boolean SKIP_ML_TESTS = Booleans.parseBoolean(System.getProperty("tests.ml.skip", "false"));
+    private static final ElasticsearchCluster cluster = buildCluster();
 
-    protected static boolean isOriginalCluster(String clusterVersion) {
-        return UPGRADE_FROM_VERSION.equals(clusterVersion);
+    private static ElasticsearchCluster buildCluster() {
+        return XPackRollingUpgradeClusterConfig.buildCluster(getOldClusterVersion(), isOldClusterDetachedVersion(), repoDirectory);
     }
+
+    @ClassRule
+    public static TestRule ruleChain = RuleChain.outerRule(repoDirectory).around(cluster);
 
     protected RestClient oldVersionClient = null;
     protected RestClient newVersionClient = null;
+
+    protected static boolean isOriginalCluster(String clusterVersion) {
+        return getOldClusterVersion().equals(clusterVersion);
+    }
 
     /**
      * Upgrade tests by design are also executed with the same version. We might want to skip some checks if that's the case, see
@@ -63,82 +76,36 @@ public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
      * @return true if the cluster version is the current version.
      */
     protected static boolean isOriginalClusterCurrent() {
-        return UPGRADE_FROM_VERSION.equals(Build.current().version());
+        return getOldClusterVersion().equals(Build.current().version());
+    }
+
+    protected AbstractXPackRollingUpgradeTestCase(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
     }
 
     @Override
-    protected boolean resetFeatureStates() {
-        return false;
+    protected ElasticsearchCluster getUpgradeCluster() {
+        return cluster;
     }
-
-    @Override
-    protected boolean preserveIndicesUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveReposUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveSnapshotsUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveTemplatesUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveRollupJobsUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveILMPoliciesUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveDataStreamsUponCompletion() {
-        return true;
-    }
-
-    @Override
-    protected boolean preserveSearchableSnapshotsIndicesUponCompletion() {
-        return true;
-    }
-
-    enum ClusterType {
-        OLD,
-        MIXED,
-        UPGRADED;
-
-        public static ClusterType parse(String value) {
-            return switch (value) {
-                case "old_cluster" -> OLD;
-                case "mixed_cluster" -> MIXED;
-                case "upgraded_cluster" -> UPGRADED;
-                default -> throw new AssertionError("unknown cluster type: " + value);
-            };
-        }
-    }
-
-    protected static final ClusterType CLUSTER_TYPE = ClusterType.parse(System.getProperty("tests.rest.suite"));
 
     @Override
     protected Settings restClientSettings() {
         return Settings.builder()
-            .put(ThreadContext.PREFIX + ".Authorization", BASIC_AUTH_VALUE)
-
-            // increase the timeout here to 90 seconds to handle long waits for a green
-            // cluster health. the waits for green need to be longer than a minute to
-            // account for delayed shards
-            .put(ESRestTestCase.CLIENT_SOCKET_TIMEOUT, "90s")
-
+            .put(super.restClientSettings())
+            .put(
+                ThreadContext.PREFIX + ".Authorization",
+                basicAuthHeaderValue("test_user", new SecureString("x-pack-test-password".toCharArray()))
+            )
             .build();
+    }
+
+    /**
+     * ML tests may need to be skipped on hosts where the old cluster version and the installed glibc are incompatible,
+     * see {@code BwcVersions#isMlCompatible} in the build logic. The build wires this into the {@code tests.ml.skip}
+     * system property per BWC version.
+     */
+    protected static boolean skipMlTests() {
+        return Booleans.parseBoolean(System.getProperty("tests.ml.skip", "false"));
     }
 
     protected Collection<String> templatesToWaitFor() {
@@ -212,7 +179,8 @@ public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
     }
 
     protected void createClientsByCapability(Predicate<TestNodeInfo> capabilityChecker) throws IOException {
-        var testNodesByCapability = collectNodeInfos(adminClient()).stream().collect(Collectors.partitioningBy(capabilityChecker));
+        Map<Boolean, List<TestNodeInfo>> testNodesByCapability = collectNodeInfos(adminClient()).stream()
+            .collect(Collectors.partitioningBy(capabilityChecker));
         if (testNodesByCapability.size() == 2) {
             oldVersionClient = buildClient(
                 restClientSettings(),
@@ -236,24 +204,24 @@ public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
         final Response response = adminClient.performRequest(request);
 
         final Map<String, Set<String>> nodeFeatures;
-        var responseData = responseAsMap(response);
+        Map<String, Object> responseData = responseAsMap(response);
         if (responseData.get("nodes_features") instanceof List<?> nodesFeatures) {
             nodeFeatures = nodesFeatures.stream()
                 .map(Map.class::cast)
                 .collect(Collectors.toUnmodifiableMap(nodeFeatureMap -> nodeFeatureMap.get("node_id").toString(), nodeFeatureMap -> {
                     @SuppressWarnings("unchecked")
-                    var features = (List<String>) nodeFeatureMap.get("features");
+                    List<String> features = (List<String>) nodeFeatureMap.get("features");
                     return new HashSet<>(features);
                 }));
         } else {
             nodeFeatures = Map.of();
         }
-        var restEndpointByNodeId = getRestEndpointByIdNodeId();
+        Map<String, String> restEndpointByNodeId = getRestEndpointByIdNodeId();
 
         return nodeInfoById().entrySet().stream().map(entry -> {
-            var version = (String) extractValue((Map<?, ?>) entry.getValue(), "version");
+            String version = (String) extractValue((Map<?, ?>) entry.getValue(), "version");
             assertNotNull(version);
-            var transportVersion = (Integer) extractValue((Map<?, ?>) entry.getValue(), "transport_version");
+            Integer transportVersion = (Integer) extractValue((Map<?, ?>) entry.getValue(), "transport_version");
             assertNotNull(transportVersion);
             return new TestNodeInfo(
                 entry.getKey(),
@@ -282,7 +250,7 @@ public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
         String restEndpoint
     ) {
         public boolean isOriginalVersionCluster() {
-            return AbstractUpgradeTestCase.isOriginalCluster(this.version());
+            return getOldClusterVersion().equals(this.version());
         }
 
         public boolean isUpgradedVersionCluster() {
@@ -293,5 +261,4 @@ public abstract class AbstractUpgradeTestCase extends ESRestTestCase {
             return features().contains(feature);
         }
     }
-
 }

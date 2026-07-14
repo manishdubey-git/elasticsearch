@@ -7,6 +7,8 @@
 
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
@@ -23,9 +25,13 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 
-public class ApiKeyBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
+public class ApiKeyBackwardsCompatibilityIT extends AbstractXPackRollingUpgradeTestCase {
 
     private static final String CERTIFICATE_IDENTITY_FIELD_FEATURE = "certificate_identity_field";
+
+    public ApiKeyBackwardsCompatibilityIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     public void testCertificateIdentityBackwardsCompatibility() throws Exception {
         final Set<TestNodeInfo> nodes = collectNodeInfos(adminClient());
@@ -42,54 +48,50 @@ public class ApiKeyBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
             newVersionNodes.stream().allMatch(info -> info.supportsFeature(CERTIFICATE_IDENTITY_FIELD_FEATURE))
         );
 
-        switch (CLUSTER_TYPE) {
-            case OLD -> {
-                var exception = expectThrows(Exception.class, () -> createCrossClusterApiKeyWithCertIdentity("CN=test-.*"));
+        if (isOldCluster()) {
+            Exception exception = expectThrows(Exception.class, () -> createCrossClusterApiKeyWithCertIdentity("CN=test-.*"));
+            assertThat(
+                exception.getMessage(),
+                anyOf(containsString("unknown field [certificate_identity]"), containsString("certificate_identity not supported"))
+            );
+        } else if (isMixedCluster()) {
+            try {
+                this.createClientsByCapability(this::nodeSupportsCertificateIdentity);
+
+                // Test against old node - should get parsing error
+                Exception oldNodeException = expectThrows(
+                    Exception.class,
+                    () -> createCrossClusterApiKeyWithCertIdentity(oldVersionClient, "CN=test-.*")
+                );
                 assertThat(
-                    exception.getMessage(),
+                    oldNodeException.getMessage(),
                     anyOf(containsString("unknown field [certificate_identity]"), containsString("certificate_identity not supported"))
                 );
+
+                // Test against new node - should get mixed-version error
+                Exception newNodeException = expectThrows(
+                    Exception.class,
+                    () -> createCrossClusterApiKeyWithCertIdentity(newVersionClient, "CN=test-.*")
+                );
+                assertThat(
+                    newNodeException.getMessage(),
+                    containsString("cluster is in a mixed-version state and does not yet support the [certificate_identity] field")
+                );
+            } finally {
+                this.closeClientsByVersion();
             }
-            case MIXED -> {
-                try {
-                    this.createClientsByCapability(this::nodeSupportsCertificateIdentity);
+        } else if (isUpgradedCluster()) {
+            // Fully upgraded cluster should support certificate identity
+            final Tuple<String, String> apiKey = createCrossClusterApiKeyWithCertIdentity("CN=test-.*");
 
-                    // Test against old node - should get parsing error
-                    Exception oldNodeException = expectThrows(
-                        Exception.class,
-                        () -> createCrossClusterApiKeyWithCertIdentity(oldVersionClient, "CN=test-.*")
-                    );
-                    assertThat(
-                        oldNodeException.getMessage(),
-                        anyOf(containsString("unknown field [certificate_identity]"), containsString("certificate_identity not supported"))
-                    );
+            // Verify the API key was created with certificate identity
+            final Request getApiKeyRequest = new Request("GET", "/_security/api_key");
+            getApiKeyRequest.addParameter("id", apiKey.v1());
+            final Response getResponse = client().performRequest(getApiKeyRequest);
+            assertOK(getResponse);
 
-                    // Test against new node - should get mixed-version error
-                    Exception newNodeException = expectThrows(
-                        Exception.class,
-                        () -> createCrossClusterApiKeyWithCertIdentity(newVersionClient, "CN=test-.*")
-                    );
-                    assertThat(
-                        newNodeException.getMessage(),
-                        containsString("cluster is in a mixed-version state and does not yet support the [certificate_identity] field")
-                    );
-                } finally {
-                    this.closeClientsByVersion();
-                }
-            }
-            case UPGRADED -> {
-                // Fully upgraded cluster should support certificate identity
-                final Tuple<String, String> apiKey = createCrossClusterApiKeyWithCertIdentity("CN=test-.*");
-
-                // Verify the API key was created with certificate identity
-                final Request getApiKeyRequest = new Request("GET", "/_security/api_key");
-                getApiKeyRequest.addParameter("id", apiKey.v1());
-                final Response getResponse = client().performRequest(getApiKeyRequest);
-                assertOK(getResponse);
-
-                final ObjectPath getPath = ObjectPath.createFromResponse(getResponse);
-                assertThat(getPath.evaluate("api_keys.0.certificate_identity"), equalTo("CN=test-.*"));
-            }
+            final ObjectPath getPath = ObjectPath.createFromResponse(getResponse);
+            assertThat(getPath.evaluate("api_keys.0.certificate_identity"), equalTo("CN=test-.*"));
         }
     }
 

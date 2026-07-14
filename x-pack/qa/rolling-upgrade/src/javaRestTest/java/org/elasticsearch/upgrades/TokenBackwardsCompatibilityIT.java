@@ -6,8 +6,11 @@
  */
 package org.elasticsearch.upgrades;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
+
 import org.apache.http.HttpHeaders;
 import org.apache.http.HttpHost;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
@@ -36,9 +39,13 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.core.IsNot.not;
 
-public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
+public class TokenBackwardsCompatibilityIT extends AbstractXPackRollingUpgradeTestCase {
 
     private Collection<RestClient> twoClients = null;
+
+    public TokenBackwardsCompatibilityIT(@Name("upgradedNodes") int upgradedNodes) {
+        super(upgradedNodes);
+    }
 
     @Before
     private void collectClientsByVersion() throws IOException {
@@ -65,7 +72,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testGeneratingTokensInOldCluster() throws Exception {
-        assumeTrue("this test should only run against the old cluster", CLUSTER_TYPE == ClusterType.OLD);
+        assumeTrue("this test should only run against the old cluster", isOldCluster());
         // Creates two access and refresh tokens and stores them in the token_backwards_compatibility_it index to be used for tests in the
         // mixed/upgraded clusters
         Map<String, Object> responseMap = createTokens(client(), "test_user", "x-pack-test-password");
@@ -88,7 +95,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testRefreshingTokensInOldCluster() throws Exception {
-        assumeTrue("this test should only run against the old cluster", CLUSTER_TYPE == ClusterType.OLD);
+        assumeTrue("this test should only run against the old cluster", isOldCluster());
         // Creates access and refresh tokens and uses the refresh token. The new resulting tokens are used in different phases
         Map<String, Object> responseMap = createTokens(client(), "test_user", "x-pack-test-password");
         String accessToken = (String) responseMap.get("access_token");
@@ -114,7 +121,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testInvalidatingTokensInOldCluster() throws Exception {
-        assumeTrue("this test should only run against the old cluster", CLUSTER_TYPE == ClusterType.OLD);
+        assumeTrue("this test should only run against the old cluster", isOldCluster());
         // Creates access and refresh tokens and tries to use the access tokens several times
         Map<String, Object> responseMap = createTokens(client(), "test_user", "x-pack-test-password");
         String accessToken = (String) responseMap.get("access_token");
@@ -135,7 +142,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
 
     public void testAccessTokensWorkInMixedCluster() throws Exception {
         // Verify that an old token continues to work during all stages of the rolling upgrade
-        assumeTrue("this test should only run against the mixed cluster", CLUSTER_TYPE == ClusterType.MIXED);
+        assumeTrue("this test should only run against the mixed cluster", isMixedCluster());
         extendExpirationTimeForAllTokens();
         for (int tokenIdx : Arrays.asList(1, 3, 4)) { // 2 is invalidated in another mixed-cluster test, 5 is invalidated in the old cluster
             Map<String, Object> source = retrieveStoredTokens(client(), tokenIdx);
@@ -145,14 +152,14 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
 
     public void testTokensStayInvalidatedInMixedCluster() throws Exception {
         // Verify that an old, invalidated token remains invalidated during all stages of the rolling upgrade
-        assumeTrue("this test should only run against the mixed cluster", CLUSTER_TYPE == ClusterType.MIXED);
+        assumeTrue("this test should only run against the mixed cluster", isMixedCluster());
         Map<String, Object> source = retrieveStoredTokens(client(), 5);
         assertAccessTokenDoesNotWork((String) source.get("token"));
         assertRefreshTokenInvalidated((String) source.get("refresh_token"));
     }
 
     public void testGeneratingTokensInMixedCluster() throws Exception {
-        assumeTrue("this test should only run against the mixed cluster", CLUSTER_TYPE == ClusterType.MIXED);
+        assumeTrue("this test should only run against the mixed cluster", isMixedCluster());
         // Creates two access and refresh tokens and stores them in the token_backwards_compatibility_it index to be used for tests in the
         // mixed/upgraded clusters
         int generatedTokenIdxDuringMixed = 10;
@@ -179,7 +186,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
 
     public void testRefreshingTokensInMixedCluster() throws Exception {
         // verify new nodes can refresh tokens created by old nodes and vice versa
-        assumeTrue("this test should only run against the mixed cluster", CLUSTER_TYPE == ClusterType.MIXED);
+        assumeTrue("this test should only run against the mixed cluster", isMixedCluster());
         for (RestClient client1 : twoClients) {
             Map<String, Object> responseMap = createTokens(client1, "test_user", "x-pack-test-password");
             String accessToken = (String) responseMap.get("access_token");
@@ -200,7 +207,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
 
     public void testInvalidatingTokensInMixedCluster() throws Exception {
         // Verify that we can invalidate an access and refresh token in a mixed cluster
-        assumeTrue("this test should only run against the mixed cluster", CLUSTER_TYPE == ClusterType.MIXED);
+        assumeTrue("this test should only run against the mixed cluster", isMixedCluster());
         Map<String, Object> source = retrieveStoredTokens(client(), 2);
         String accessToken = (String) source.get("token");
         String refreshToken = (String) source.get("refresh_token");
@@ -214,7 +221,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testTokensStayInvalidatedInUpgradedCluster() throws Exception {
-        assumeTrue("this test should only run against the upgraded cluster", CLUSTER_TYPE == ClusterType.UPGRADED);
+        assumeTrue("this test should only run against the upgraded cluster", isUpgradedCluster());
         for (int tokenIdx : Arrays.asList(2, 5)) {
             Map<String, Object> source = retrieveStoredTokens(client(), tokenIdx);
             assertAccessTokenDoesNotWork((String) source.get("token"));
@@ -223,7 +230,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testAccessTokensWorkInUpgradedCluster() throws Exception {
-        assumeTrue("this test should only run against the upgraded cluster", CLUSTER_TYPE == ClusterType.UPGRADED);
+        assumeTrue("this test should only run against the upgraded cluster", isUpgradedCluster());
         extendExpirationTimeForAllTokens();
         for (int tokenIdx : Arrays.asList(3, 4, 10, 12)) {
             Map<String, Object> source = retrieveStoredTokens(client(), tokenIdx);
@@ -232,7 +239,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testGeneratingTokensInUpgradedCluster() throws Exception {
-        assumeTrue("this test should only run against the upgraded cluster", CLUSTER_TYPE == ClusterType.UPGRADED);
+        assumeTrue("this test should only run against the upgraded cluster", isUpgradedCluster());
         Map<String, Object> responseMap = createTokens(client(), "test_user", "x-pack-test-password");
         String accessToken = (String) responseMap.get("access_token");
         assertNotNull(accessToken);
@@ -242,7 +249,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testRefreshingTokensInUpgradedCluster() throws Exception {
-        assumeTrue("this test should only run against the upgraded cluster", CLUSTER_TYPE == ClusterType.UPGRADED);
+        assumeTrue("this test should only run against the upgraded cluster", isUpgradedCluster());
         for (int tokenIdx : Arrays.asList(4, 10, 12)) {
             Map<String, Object> source = retrieveStoredTokens(client(), tokenIdx);
             Map<String, Object> refreshedResponseMap = refreshToken(client(), (String) source.get("refresh_token"));
@@ -255,7 +262,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     }
 
     public void testInvalidatingTokensInUpgradedCluster() throws Exception {
-        assumeTrue("this test should only run against the upgraded cluster", CLUSTER_TYPE == ClusterType.UPGRADED);
+        assumeTrue("this test should only run against the upgraded cluster", isUpgradedCluster());
         for (int tokenIdx : Arrays.asList(1, 11, 13)) {
             Map<String, Object> source = retrieveStoredTokens(client(), tokenIdx);
             String accessToken = (String) source.get("token");
@@ -405,7 +412,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
      */
     private void extendExpirationTimeForAllTokens() throws Exception {
         final List<String> tokensIds = getAllTokenIds();
-        final var bulkRequest = new Request("POST", "/.security-tokens/_bulk?refresh=true");
+        final Request bulkRequest = new Request("POST", "/.security-tokens/_bulk?refresh=true");
         bulkRequest.setOptions(bulkRequest.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         final long newExpirationTime = Instant.now().plus(1, ChronoUnit.HOURS).toEpochMilli();
         bulkRequest.setJsonEntity(tokensIds.stream().map(tokenId -> Strings.format("""
@@ -420,7 +427,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
 
     private void refreshSecurityTokensIndex() throws IOException {
         // Ensure all tokens are available for search (token creation and other tokens operations have a WAIT_UNTIL refresh policy)
-        final var refreshRequest = new Request("POST", "/.security-tokens/_refresh");
+        final Request refreshRequest = new Request("POST", "/.security-tokens/_refresh");
         refreshRequest.setOptions(refreshRequest.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         assertOK(client().performRequest(refreshRequest));
     }
@@ -428,7 +435,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
     private List<String> getAllTokenIds() throws IOException {
         refreshSecurityTokensIndex();
         final long searchSize = 100L;
-        final var searchRequest = new Request("POST", "/.security-tokens/_search?size=" + searchSize);
+        final Request searchRequest = new Request("POST", "/.security-tokens/_search?size=" + searchSize);
         searchRequest.setOptions(searchRequest.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         searchRequest.setJsonEntity("""
             {
@@ -440,7 +447,7 @@ public class TokenBackwardsCompatibilityIT extends AbstractUpgradeTestCase {
             }""");
         final Response searchResponse = client().performRequest(searchRequest);
         assertOK(searchResponse);
-        var response = SearchResponseUtils.responseAsSearchResponse(searchResponse);
+        SearchResponse response = SearchResponseUtils.responseAsSearchResponse(searchResponse);
         try {
             final SearchHits searchHits = response.getHits();
             assertThat(
