@@ -47,6 +47,7 @@ import javax.tools.Diagnostic.Kind;
  * @param structReturnSimpleName simple name of the struct return type; non-null only when {@code isStructFactory}
  * @param packedElementSimpleName simple name of the array element record; non-null only when {@code isStructFactory}
  *        and the return struct declares an {@code @ArrayField} accessor
+ * @param boundsChecks native-call bounds checks from parameter annotations, one entry per annotated parameter
  */
 public record MethodModel(
     String methodName,
@@ -59,7 +60,8 @@ public record MethodModel(
     int firstVariadicArg,
     boolean isStructFactory,
     String structReturnSimpleName,
-    String packedElementSimpleName
+    String packedElementSimpleName,
+    List<BoundsCheckModel> boundsChecks
 ) {
 
     /** Name of the static {@code MethodHandle} field generated for this method in the {@code $Impl} class. */
@@ -146,6 +148,11 @@ public record MethodModel(
             }
         }
 
+        List<BoundsCheckModel> boundsChecks = BoundsCheckModel.from(method, paramTypes, messager);
+        if (boundsChecks == null) {
+            return null;
+        }
+
         return new MethodModel(
             methodName,
             function.value(),
@@ -157,7 +164,8 @@ public record MethodModel(
             firstVariadicArg,
             false,
             null,
-            null
+            null,
+            boundsChecks
         );
     }
 
@@ -240,7 +248,8 @@ public record MethodModel(
             -1,
             true,
             structReturnSimpleName,
-            packedElementSimpleName
+            packedElementSimpleName,
+            List.of()
         );
     }
 
