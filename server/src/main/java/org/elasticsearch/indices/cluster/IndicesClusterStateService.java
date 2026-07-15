@@ -74,6 +74,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardLongFieldRange;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.PeerRecoverySourceService;
 import org.elasticsearch.indices.recovery.PeerRecoveryTargetService;
 import org.elasticsearch.indices.recovery.RecoveryClusterStateDelay;
@@ -1195,7 +1196,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
 
         @Override
-        public void onRecoveryFailure(RecoveryFailedException e, boolean sendShardFailure) {
+        public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
             RecoveryClusterStateDelay.ensureClusterStateVersion(
                 creationClusterStateVersion,
                 clusterService,
@@ -1203,7 +1204,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 threadPool.getThreadContext(),
                 ActionListener.noop(),
                 listener -> {
-                    handleRecoveryFailure(shardRouting, sendShardFailure, e);
+                    handleRecoveryFailure(shardRouting, failureStrategy, e);
                     listener.onResponse(null);
                 }
             );
@@ -1218,19 +1219,28 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     }
 
     // package-private for testing
-    synchronized void handleRecoveryFailure(ShardRouting shardRouting, boolean sendShardFailure, Exception failure) {
+    synchronized void handleRecoveryFailure(ShardRouting shardRouting, FailureStrategy failureStrategy, Exception failure) {
         try {
+            ClusterState state = clusterService.state();
             CloseUtils.executeDirectly(
                 l -> failAndRemoveShard(
                     shardRouting,
-                    sendShardFailure,
+                    failureStrategy.sendShardFailure(),
                     "failed recovery",
                     failure,
-                    clusterService.state(),
+                    state,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE,
                     l
                 )
             );
+            if (failureStrategy.retry()) {
+                // Fork onto cluster state applier thread to retry attempt to create shard
+                logger.info("retry recovery [{}]", shardRouting.shardId());
+                clusterService.getClusterApplierService()
+                    .runOnApplierThread("retry recovery " + shardRouting.shardId(), Priority.NORMAL, currentState -> {
+                        createShard(shardRouting, currentState);
+                    }, ActionListener.noop());
+            }
         } catch (Exception e) {
             // should not be possible
             final var wrappedException = new IllegalStateException("unexpected failure in handleRecoveryFailure on " + shardRouting, e);
