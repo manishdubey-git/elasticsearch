@@ -110,6 +110,7 @@ import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
+import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.ThreadPool;
 
@@ -1367,9 +1368,10 @@ public class InternalEngine extends Engine {
     }
 
     @Override
-    public List<IndexResult> indexBatch(List<Index> operations, SourceBatch batch) throws IOException {
-        assert operations.size() == batch.docCount()
-            : "operations [" + operations.size() + "] must map 1:1 to batch rows [" + batch.docCount() + "]";
+    public List<IndexResult> indexBatch(EngineBatch engineBatch) throws IOException {
+        final List<Index> operations = engineBatch.operations();
+        assert operations.size() == engineBatch.sourceBatch().docCount()
+            : "operations [" + operations.size() + "] must map 1:1 to batch rows [" + engineBatch.sourceBatch().docCount() + "]";
         try (var ignored = acquireEnsureOpenRef()) {
             // If the first operation is recovery they are all recovery
             boolean isRecovery = operations.getFirst().origin().isRecovery();
@@ -1399,7 +1401,7 @@ public class InternalEngine extends Engine {
                     }
 
                     assert assertNoDuplicateUidsInSubBatch(operations, idx, subBatchCount);
-                    processSubBatch(operations, idx, subBatchCount, batch, allResults);
+                    processSubBatch(operations, idx, subBatchCount, engineBatch, allResults);
                 } catch (RuntimeException | IOException e) {
                     failOnTragicEvent(idx, subBatchCount, operations, e);
                     throw e;
@@ -1447,8 +1449,100 @@ public class InternalEngine extends Engine {
         }
     }
 
-    private void processSubBatch(List<Index> operations, int subBatchIdx, int subBatchSize, SourceBatch batch, IndexResult[] allResults)
-        throws IOException {
+    private static boolean isColumnBatchEligible(IndexingStrategy[] plans, IndexResult[] allResults, int subBatchIdx, int subBatchSize) {
+        for (int i = 0; i < subBatchSize; i++) {
+            if (allResults[subBatchIdx + i] != null) {
+                // early (e.g. preflight failure) result already set
+                return false;
+            }
+            final IndexingStrategy plan = plans[i];
+            if (plan.indexIntoLucene == false || plan.useLuceneUpdateDocument || plan.addStaleOpToLucene) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void indexColumnSubBatch(
+        MappedColumns slice,
+        Index[] subBatchOps,
+        IndexingStrategy[] plans,
+        int subBatchIdx,
+        int subBatchSize,
+        IndexResult[] allResults
+    ) throws IOException {
+        try {
+            indexWriter.addBatch(slice.toColumnBatch());
+            for (int i = 0; i < subBatchSize; i++) {
+                final Index op = subBatchOps[i];
+                final IndexingStrategy plan = plans[i];
+                allResults[subBatchIdx + i] = new IndexResult(
+                    plan.versionForIndexing,
+                    op.primaryTerm(),
+                    op.seqNo(),
+                    plan.currentNotFoundOrDeleted,
+                    op.id()
+                );
+            }
+        } catch (Exception ex) {
+            if (ex instanceof AlreadyClosedException == false
+                && indexWriter.getTragicException() == null
+                && treatDocumentFailureAsTragicError(subBatchOps[0]) == false) {
+                for (int i = 0; i < subBatchSize; i++) {
+                    final Index op = subBatchOps[i];
+                    allResults[subBatchIdx + i] = new IndexResult(ex, Versions.MATCH_ANY, op.primaryTerm(), op.seqNo(), op.id());
+                }
+            } else {
+                throw ex;
+            }
+        }
+    }
+
+    private void indexColumnRowSubBatch(
+        MappedColumns slice,
+        Index[] subBatchOps,
+        IndexingStrategy[] plans,
+        int subBatchIdx,
+        int subBatchSize,
+        IndexResult[] allResults
+    ) throws IOException {
+        final MappedColumns.RowCursor cursor = slice.rowCursor();
+
+        for (int i = 0; i < subBatchSize; i++) {
+            // advance() must be called unconditionally to keep all column cursors correctly positioned,
+            // even for documents that will not be written to Lucene.
+            cursor.advance();
+
+            final int originalIdx = subBatchIdx + i;
+            if (allResults[originalIdx] != null) {
+                // Early result already set (e.g. preflight error) — skip Lucene write.
+                continue;
+            }
+            final IndexingStrategy plan = plans[i];
+            final Index op = subBatchOps[i];
+
+            if (plan.indexIntoLucene || plan.addStaleOpToLucene) {
+                allResults[originalIdx] = writeLuceneDocuments(op, plan, List.of(new LuceneDocument(cursor.fields())));
+            } else {
+                allResults[originalIdx] = new IndexResult(
+                    plan.versionForIndexing,
+                    op.primaryTerm(),
+                    op.seqNo(),
+                    plan.currentNotFoundOrDeleted,
+                    op.id()
+                );
+            }
+        }
+    }
+
+    private void processSubBatch(
+        List<Index> operations,
+        int subBatchIdx,
+        int subBatchSize,
+        EngineBatch engineBatch,
+        IndexResult[] allResults
+    ) throws IOException {
+        final SourceBatch batch = engineBatch.sourceBatch();
         final boolean fromTranslog = operations.getFirst().origin().isFromTranslog();
         assert assertNoMixedRecoveryOperations(operations);
         final Index[] subBatchOps = new Index[subBatchSize];
@@ -1556,27 +1650,21 @@ public class InternalEngine extends Engine {
             }
 
             // Lucene
+            final MappedColumns slice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
+            slice.fillPrimaryTerm(primaryTerm);
             for (int i = 0; i < subBatchSize; i++) {
-                int originalIdx = subBatchIdx + i;
-                if (allResults[originalIdx] != null) {
-                    // early result already set
-                    continue;
+                if (allResults[subBatchIdx + i] == null) {
+                    slice.setSeqNo(i, subBatchOps[i].seqNo());
+                    slice.setVersion(i, plans[i].versionForIndexing);
                 }
-                IndexingStrategy plan = plans[i];
-                Index op = subBatchOps[i];
-
-                if (plan.indexIntoLucene || plan.addStaleOpToLucene) {
-                    // TODO: Should be able to optimize batch adds of append-only documents
-                    allResults[originalIdx] = indexIntoLucene(op, plan);
-                } else {
-                    allResults[originalIdx] = new IndexResult(
-                        plan.versionForIndexing,
-                        op.primaryTerm(),
-                        op.seqNo(),
-                        plan.currentNotFoundOrDeleted,
-                        op.id()
-                    );
-                }
+            }
+            if (isColumnBatchEligible(plans, allResults, subBatchIdx, subBatchSize)) {
+                indexColumnSubBatch(slice, subBatchOps, plans, subBatchIdx, subBatchSize, allResults);
+            } else {
+                // Sub-batch is not addBatch-eligible (e.g. contains retries, version-conflict updates,
+                // or stale ops). Build per-doc Lucene documents from the columns and route each op
+                // through the normal add/update/softUpdate helpers.
+                indexColumnRowSubBatch(slice, subBatchOps, plans, subBatchIdx, subBatchSize, allResults);
             }
 
             // Translog
@@ -1909,23 +1997,27 @@ public class InternalEngine extends Engine {
          */
         index.parsedDoc().updateSeqID(index.seqNo(), index.primaryTerm());
         index.parsedDoc().version().setLongValue(plan.versionForIndexing);
+        logDocumentsDetails(index.docs(), index.id(), index.uid());
+        return writeLuceneDocuments(index, plan, index.docs());
+    }
+
+    private IndexResult writeLuceneDocuments(Index op, IndexingStrategy plan, List<LuceneDocument> docs) throws IOException {
         try {
-            logDocumentsDetails(index.docs(), index.id(), index.uid());
             if (plan.addStaleOpToLucene) {
-                addStaleDocs(index.docs(), indexWriter);
+                addStaleDocs(docs, indexWriter);
             } else if (plan.useLuceneUpdateDocument) {
-                assert assertMaxSeqNoOfUpdatesIsAdvanced(index.uid(), index.seqNo(), true, true);
-                updateDocs(index.uid(), index.docs(), indexWriter);
+                assert assertMaxSeqNoOfUpdatesIsAdvanced(op.uid(), op.seqNo(), true, true);
+                updateDocs(op.uid(), docs, indexWriter);
             } else {
                 // document does not exist, we can optimize for create, but double check if assertions are running
-                assert assertDocDoesNotExist(index, canOptimizeAddDocument(index) == false);
-                addDocs(index.docs(), indexWriter);
+                assert assertDocDoesNotExist(op, canOptimizeAddDocument(op) == false);
+                addDocs(docs, indexWriter);
             }
-            return new IndexResult(plan.versionForIndexing, index.primaryTerm(), index.seqNo(), plan.currentNotFoundOrDeleted, index.id());
+            return new IndexResult(plan.versionForIndexing, op.primaryTerm(), op.seqNo(), plan.currentNotFoundOrDeleted, op.id());
         } catch (Exception ex) {
             if (ex instanceof AlreadyClosedException == false
                 && indexWriter.getTragicException() == null
-                && treatDocumentFailureAsTragicError(index) == false) {
+                && treatDocumentFailureAsTragicError(op) == false) {
                 /* There is no tragic event recorded so this must be a document failure.
                  *
                  * The handling inside IW doesn't guarantee that a tragic / aborting exception
@@ -1939,7 +2031,7 @@ public class InternalEngine extends Engine {
                  * we return a `MATCH_ANY` version to indicate no document was index. The value is
                  * not used anyway
                  */
-                return new IndexResult(ex, Versions.MATCH_ANY, index.primaryTerm(), index.seqNo(), index.id());
+                return new IndexResult(ex, Versions.MATCH_ANY, op.primaryTerm(), op.seqNo(), op.id());
             } else {
                 throw ex;
             }
