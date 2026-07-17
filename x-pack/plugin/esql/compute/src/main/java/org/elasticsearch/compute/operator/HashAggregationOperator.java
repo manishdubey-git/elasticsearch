@@ -19,6 +19,7 @@ import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorEvaluationContext;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.TimeBucketBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
@@ -277,6 +278,23 @@ public class HashAggregationOperator implements Operator {
                     driverContext
                 );
             }
+
+            if (groups.getFirst().timeBucket()) {
+                return new HashAggregationOperator(
+                    aggregatorMode,
+                    aggregators,
+                    () -> wrapBlockHash(
+                        driverContext,
+                        new TimeBucketBlockHash(groups.getFirst().channel(), groups.subList(1, groups.size()), driverContext.blockFactory())
+                    ),
+                    partialEmitKeysThreshold,
+                    partialEmitUniquenessThreshold,
+                    maxPageSize,
+                    topAggregation,
+                    driverContext
+                );
+            }
+
             return new HashAggregationOperator(
                 aggregatorMode,
                 aggregators,
@@ -289,6 +307,7 @@ public class HashAggregationOperator implements Operator {
             );
         }
 
+        // hook for randomized testing used to override hash impl
         protected BlockHash wrapBlockHash(DriverContext driverContext, BlockHash hash) {
             return hash;
         }
