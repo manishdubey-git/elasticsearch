@@ -46,6 +46,12 @@ import java.util.function.Supplier;
 /// released when the recovery's [RecoveryListener] completes.
 /// The max number of concurrent recovery slots is controlled by the [#INDICES_RECOVERY_MAX_CONCURRENT_RECOVERIES_SETTING]
 /// dynamic setting.
+///
+/// In addition to the concurrency bound, dispatch is subject to the node-wide [RecoveryGate] (a [CompositeRecoveryGate] of the node's
+/// gates): while it is blocking (e.g. under resource pressure) no queued recovery is dispatched. On every dispatch attempt the service
+/// consults the gate through its [RecoveryGateMonitor], which reads the (pure) decision, reports when it transitions (which gate, and
+/// for how long recoveries were held back), and returns it; while it is blocking nothing is dispatched, and — because a gate change
+/// re-runs [#fillSlots] via the gate's change handler — what was queued is promptly dispatched once the gate unblocks.
 public final class ThrottlingRecoveryService extends AbstractLifecycleComponent implements ClusterStateListener {
 
     private static final Logger logger = LogManager.getLogger(ThrottlingRecoveryService.class);
@@ -67,6 +73,8 @@ public final class ThrottlingRecoveryService extends AbstractLifecycleComponent 
     private final ProjectResolver projectResolver;
     private final ClusterService clusterService;
     private final RecoverySchedulingListener schedulingListener;
+    /// Reads the node-wide gate, detects and times its decision transitions, and reports them for metrics (see [#fillSlots]).
+    private final RecoveryGateMonitor gateMonitor;
 
     private int maxConcurrentRecoveries;
     private int runningRecoveries = 0;
@@ -77,17 +85,32 @@ public final class ThrottlingRecoveryService extends AbstractLifecycleComponent 
     /// Entries are pruned by [#clusterChanged] once the corresponding shard stops initializing or its allocationId changes.
     private final Map<String, ShardId> cancelledAllocationIds = new HashMap<>();
 
+    /// Convenience constructor with an empty [CompositeRecoveryGate] (every recovery may start as soon as a slot is free). Used by
+    /// tests and callers that do not configure data-node-side recovery gating.
     public ThrottlingRecoveryService(
         ThreadPool threadPool,
         ProjectResolver projectResolver,
         ClusterService clusterService,
         RecoverySchedulingListener schedulingListener
     ) {
+        this(threadPool, projectResolver, clusterService, schedulingListener, new CompositeRecoveryGate());
+    }
+
+    public ThrottlingRecoveryService(
+        ThreadPool threadPool,
+        ProjectResolver projectResolver,
+        ClusterService clusterService,
+        RecoverySchedulingListener schedulingListener,
+        RecoveryGate recoveryGate
+    ) {
         this.executor = threadPool.generic();
         this.threadContext = threadPool.getThreadContext();
         this.projectResolver = projectResolver;
         this.schedulingListener = schedulingListener;
         this.clusterService = clusterService;
+        this.gateMonitor = new RecoveryGateMonitor(recoveryGate, schedulingListener, threadPool::relativeTimeInMillis);
+        // A gate change re-runs fillSlots, which re-reads the gate and detects/publishes any transition, then dispatches.
+        recoveryGate.setGateChangeHandler(this::fillSlots);
     }
 
     @Override
@@ -282,18 +305,25 @@ public final class ThrottlingRecoveryService extends AbstractLifecycleComponent 
         return lifecycle.stoppedOrClosed();
     }
 
-    /// Drains the pending queue up to the max slot capacity
+    /// Re-reads the node-wide gate decision and drains the pending queue up to the max slot capacity. Called on every enqueue, slot
+    /// release, and gate change (the gate's change handler is wired to this), so it is the single place that reacts to the gate: while
+    /// the gate is blocking (e.g. under resource pressure) it dispatches nothing.
+    ///
+    /// Reading the gate and detecting/reporting a transition is delegated to the [RecoveryGateMonitor] (off this service's lock — it
+    /// serializes on its own so transitions are observed in one consistent order, and emits metrics off-lock). Its returned decision
+    /// then gates dispatch under this lock. Gating is decision-based (independent of the queue): the node can be "blocked" with nothing
+    /// queued, and the block duration measures how long the scheduler held recoveries back.
     private void fillSlots() {
+        final RecoveryGate.Decision decision = gateMonitor.check();
         final List<PendingRecovery> recoveriesToDispatch = new ArrayList<>();
         synchronized (this) {
-            if (isClosed()) {
-                return;
-            }
-            while (pendingRecoveries.isEmpty() == false && runningRecoveries < maxConcurrentRecoveries) {
-                final PendingRecovery recovery = pendingRecoveries.poll();
-                recoveriesToDispatch.add(recovery);
-                runningRecoveries++;
-                recovery.stats().targetRecoveryDequeuedAndStarted(recovery.recoveryState().getRecoverySource().getType());
+            if (isClosed() == false && decision.mayRun()) {
+                while (pendingRecoveries.isEmpty() == false && runningRecoveries < maxConcurrentRecoveries) {
+                    final PendingRecovery recovery = pendingRecoveries.poll();
+                    recoveriesToDispatch.add(recovery);
+                    runningRecoveries++;
+                    recovery.stats().targetRecoveryDequeuedAndStarted(recovery.recoveryState().getRecoverySource().getType());
+                }
             }
         }
         for (PendingRecovery recovery : recoveriesToDispatch) {

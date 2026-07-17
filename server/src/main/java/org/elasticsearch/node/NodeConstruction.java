@@ -152,6 +152,7 @@ import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.indices.recovery.CompositeRecoveryGate;
 import org.elasticsearch.indices.recovery.CompositeRecoverySchedulingListener;
 import org.elasticsearch.indices.recovery.PeerRecoverySourceService;
 import org.elasticsearch.indices.recovery.PeerRecoveryTargetService;
@@ -198,6 +199,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsLoader;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.RecoveryPlannerPlugin;
+import org.elasticsearch.plugins.RecoveryPlugin;
 import org.elasticsearch.plugins.ReloadablePlugin;
 import org.elasticsearch.plugins.RepositoryPlugin;
 import org.elasticsearch.plugins.ScriptPlugin;
@@ -931,11 +933,17 @@ class NodeConstruction {
         };
 
         final CompositeRecoverySchedulingListener recoverySchedulingListeners = new CompositeRecoverySchedulingListener();
+        // Data-node recovery gates decide whether new recoveries may start now (beyond the concurrency bound). The composite gate is a
+        // pure aggregator, empty by default (no gating); plugins contribute gates via RecoveryPlugin#getRecoveryGates, collected into
+        // it below once plugin components have been created. The throttling service reads the composite gate to gate dispatch and owns
+        // the block-state tracking and metrics; a gate change re-runs the service's dispatch via the gate's change handler.
+        final CompositeRecoveryGate compositeRecoveryGate = new CompositeRecoveryGate();
         final ThrottlingRecoveryService throttlingRecoveryService = new ThrottlingRecoveryService(
             threadPool,
             projectResolver,
             clusterService,
-            recoverySchedulingListeners
+            recoverySchedulingListeners,
+            compositeRecoveryGate
         );
 
         IndicesService indicesService = new IndicesServiceBuilder().settings(settings)
@@ -1117,6 +1125,14 @@ class NodeConstruction {
             // Return both
             return Stream.of(componentObjects, componentsFromInjector).flatMap(Collection::stream).toList();
         }).toList();
+
+        // Collect data-node recovery gates contributed by plugins (built in createComponents above) into the composite gate. As each
+        // gate is added the composite wires the throttling service's re-check as the gate's change handler
+        // (RecoveryGate#setGateChangeHandler),
+        // so a gate change re-runs the service's dispatch, which re-reads the gate and holds recoveries back or wakes them.
+        pluginsService.filterPlugins(RecoveryPlugin.class)
+            .flatMap(recoveryPlugin -> recoveryPlugin.getRecoveryGates().stream())
+            .forEach(compositeRecoveryGate::addGate);
 
         var terminationHandlers = pluginsService.loadServiceProviders(TerminationHandlerProvider.class)
             .stream()
