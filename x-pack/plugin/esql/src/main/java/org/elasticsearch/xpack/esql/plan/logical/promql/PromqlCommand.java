@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryArithmetic;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryComparison;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryOperator;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinarySet;
@@ -485,23 +486,35 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             );
                         }
                     });
-                    if (binaryOperator.match() != VectorMatch.NONE) {
-                        failures.add(
-                            fail(
-                                lp,
-                                "{} queries with group modifiers are not supported at this time [{}]",
-                                lp.getClass().getSimpleName(),
-                                lp.sourceText()
-                            )
-                        );
+                    // on/ignoring (+ group_left/group_right) vector matching translates arithmetic and comparison operators to an EqJoin,
+                    // either at the expression root or nested inside an outer operation. Set operators (and/unless/or) are validated
+                    // separately by verifySetOperator below.
+                    if (binaryOperator.match() != VectorMatch.NONE
+                        && (binaryOperator instanceof VectorBinaryArithmetic || binaryOperator instanceof VectorBinaryComparison)) {
+                        if (isAggregated(binaryOperator.left()) == false || isAggregated(binaryOperator.right()) == false) {
+                            // v0 joins the two operands on their aggregation grouping labels, so both must be an aggregated instant
+                            // vector (e.g. sum by (...)); bare selectors and per-series functions have no grouping labels to match on.
+                            failures.add(
+                                fail(
+                                    lp,
+                                    "vector matching with on/ignoring/group_left/group_right is only supported between aggregated "
+                                        + "series (e.g. sum by (...)) at this time [{}]",
+                                    lp.sourceText()
+                                )
+                            );
+                        }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
-                        if (root.get() == false) {
+                        // A vector-matched comparison translates to an EqJoin and can nest inside an outer operation; a scalar comparison
+                        // (no on/ignoring) is still only supported at the expression root.
+                        if (comp.match() == VectorMatch.NONE && root.get() == false) {
                             failures.add(
                                 fail(lp, "comparison operators are only supported at the top-level at this time [{}]", lp.sourceText())
                             );
                         }
-                        if (comp.right() instanceof LiteralSelector == false) {
+                        // A vector-matched comparison (on/ignoring) compares two vectors via an EqJoin; without matching, only a
+                        // scalar (literal) right-hand side is supported.
+                        if (comp.match() == VectorMatch.NONE && comp.right() instanceof LiteralSelector == false) {
                             failures.add(
                                 fail(
                                     lp,
@@ -515,7 +528,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         }
                     }
                     if (binaryOperator instanceof VectorBinarySet setOp) {
-                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp));
+                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp), root.get());
                     }
                     if (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right())) {
                         failures.add(fail(lp, "binary expressions with WITHOUT are not supported at this time [{}]", lp.sourceText()));
@@ -535,7 +548,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (binaryOperator instanceof VectorBinarySet == false
                         && hasSourceBackedExpression(binaryOperator.left())
                         && hasSourceBackedExpression(binaryOperator.right())
-                        && distinctSelectorOffsets(binaryOperator).size() > 1) {
+                        && collectAllOffsetsForBranch(binaryOperator).size() > 1) {
                         failures.add(
                             fail(lp, "binary expressions with different offsets are not supported at this time [{}]", lp.sourceText())
                         );
@@ -564,18 +577,47 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      *       implementation limitations, flagged with "at this time".</li>
      * </ul>
      */
-    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion) {
+    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion, boolean root) {
         if (PromqlPlan.returnsScalar(setOp.left()) || PromqlPlan.returnsScalar(setOp.right())) {
             failures.add(fail(setOp, "set operator \"{}\" not allowed in binary scalar expression", setOp.op().keyword()));
             return;
         }
-        if (setOp.op() != VectorBinarySet.SetOp.UNION) {
-            failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
-            return;
+        switch (setOp.op()) {
+            case UNION -> {
+                if (setOp.match() != VectorMatch.NONE) {
+                    // `or` with on/ignoring is not translated yet; the union path matches on the full label set.
+                    failures.add(fail(setOp, "set operator [or] with on/ignoring is not supported at this time [{}]", setOp.sourceText()));
+                } else if (isTopLevelUnion == false) {
+                    failures.add(fail(setOp, "set operator [or] is only supported at the top-level at this time [{}]", setOp.sourceText()));
+                }
+            }
+            case INTERSECT -> {
+                // `and` (optionally with on/ignoring) is translated to a top-level INNER equi-join (a semi-join) between two aggregated
+                // vectors, mirroring arithmetic/comparison vector matching.
+                if (root == false) {
+                    failures.add(
+                        fail(setOp, "set operator [and] is only supported at the top-level at this time [{}]", setOp.sourceText())
+                    );
+                } else if (isAggregated(setOp.left()) == false || isAggregated(setOp.right()) == false) {
+                    failures.add(
+                        fail(
+                            setOp,
+                            "set operator [and] is only supported between aggregated series (e.g. sum by (...)) at this time [{}]",
+                            setOp.sourceText()
+                        )
+                    );
+                }
+            }
+            // `unless` (anti-join) has no physical executor yet; keep rejecting it.
+            case SUBTRACT -> failures.add(
+                fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText())
+            );
         }
-        if (isTopLevelUnion == false) {
-            failures.add(fail(setOp, "set operator [or] is only supported at the top-level at this time [{}]", setOp.sourceText()));
-        }
+    }
+
+    /** Whether an operand is an across-series aggregation (e.g. {@code sum by (...)}), whose grouping labels vector matching joins on. */
+    private static boolean isAggregated(LogicalPlan operand) {
+        return operand instanceof AcrossSeriesAggregate;
     }
 
     /**
@@ -615,7 +657,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * carry no data window and are excluded. More than one distinct value within a merged binary operator is
      * unsupported (see the verifier guard).
      */
-    private static Set<Duration> distinctSelectorOffsets(LogicalPlan plan) {
+    private static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
         Set<Duration> offsets = new HashSet<>();
         for (Selector selector : plan.collect(Selector.class)) {
             if (selector instanceof LiteralSelector == false && selector.evaluation() != null) {
@@ -631,7 +673,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * expression are rejected), so the first source-backed selector's offset is representative. {@link Duration#ZERO}
      * when there is none.
      */
-    public Duration offset(LogicalPlan branch) {
+    public Duration collectFirstOffsetForBranch(LogicalPlan branch) {
         for (Selector selector : branch.collect(Selector.class)) {
             if (selector instanceof LiteralSelector == false && selector.evaluation() != null) {
                 return selector.evaluation().offsetDuration();
@@ -657,10 +699,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Returns the local evaluation timestamp for the current selector branch.
      * <p>
      * Unlike {@link PromqlCommand#timestamp()}, which returns the global evaluation timestamp,
-     * this function returns the plan fragment timestamp and includes any applied offset.
+     * this function returns the plan branch timestamp and includes any applied offset.
      */
-    public Expression timestamp(LogicalPlan fragment) {
-        var offset = offset(fragment);
+    public Expression collectEvaluationTimestampForBranch(LogicalPlan branch) {
+        var offset = collectFirstOffsetForBranch(branch);
         var timestamp = timestamp();
         if (offset.isZero() || timestamp == null || timestamp.resolved() == false) {
             return timestamp;
