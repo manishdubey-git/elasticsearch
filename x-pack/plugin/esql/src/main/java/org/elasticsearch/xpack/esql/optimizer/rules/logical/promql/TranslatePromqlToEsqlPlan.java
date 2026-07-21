@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.promql;
 
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.time.DateUtils;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
@@ -98,6 +97,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -123,10 +123,10 @@ import static org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.Promql
  *           \_ Aggregate[avg(sum_result), groupBy=[step]]
  *                 \_ TimeSeriesAggregate[sum(rate(value)), groupBy=[step, cluster]]
  * </pre>
- * Mechanism: a {@link Translation} instance per command; recursive descent via {@code translateNode()} where every AST
- * node produces a {@link Table} its parent composes, and the top-level forms (single pipeline, {@code or} union,
- * vector-match join) stitch finished tables. A vector-match operand is translated by a sub-{@link Translation} against
- * its own forked command, so the two join inputs share no attribute ids by construction.
+ * Mechanism: a {@link Translation} instance per command; recursive descent via {@code doTranslateNode()} where every AST
+ * node produces a {@link IntermediateResult} its parent composes, and the top-level forms (single pipeline, {@code or}
+ * union, vector-match join) stitch finished tables. A vector-match operand is translated by a sub-{@link Translation}
+ * against its own forked command, so the two join inputs share no attribute ids by construction.
  */
 public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.ParameterizedAnalyzerRule<PromqlCommand, AnalyzerContext> {
     // Sentinel bounds for open-ended range queries (PROMQL step=X without explicit start/end): TStep requires explicit bounds,
@@ -134,21 +134,21 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
     private static final Instant EPOCH_MIN = Instant.EPOCH;
     private static final Instant EPOCH_MAX = Instant.ofEpochMilli(DateUtils.MAX_MILLIS_BEFORE_9999);
 
-    /** RAW: an unaggregated source frame. GROUPED: a finished vector frame. FOLDED: a compile-time constant/empty plan. */
+    /** BARE: an unaggregated source frame. GROUPED: a finished vector frame. CONST: a compile-time constant/empty plan. */
     private enum Kind {
-        RAW,
+        BARE,
         GROUPED,
-        FOLDED
+        CONST
     }
 
     /**
      * The single value flowing through the compiler: a table - an ESQL plan together with its defined columns. Every AST
-     * node translates to a Table and the stitching operations (joins, unions, regroups, the command coda) compose tables
-     * by their declared columns instead of rediscovering them in the plan output. Mid-descent {@code value} is a (possibly
-     * not yet materialized) expression parents compose into larger expressions; a finished pipeline's {@code value} is a
-     * defined column ({@link #valueColumn()}) and its {@code step} is filled in.
+     * node translates to such a table and the stitching operations (joins, unions, regroups, the command coda) compose
+     * tables by their declared columns instead of rediscovering them in the plan output. Mid-descent {@code value} is a
+     * (possibly not yet materialized) expression parents compose into larger expressions; a finished pipeline's
+     * {@code value} is a defined column ({@link #valueColumn()}) and its {@code step} is filled in.
      */
-    private record Table(
+    private record IntermediateResult(
         /* Output ESQL plan: the source relation (cmd.child()) with this node's operators stacked on top. */
         LogicalPlan plan,
         /* This node's numeric value: an expression mid-descent, a defined column once the pipeline is finished. */
@@ -162,16 +162,16 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         /* How far this table has been compiled - the compiler knows what it built instead of inspecting the plan. */
         Kind kind
     ) {
-        Table(LogicalPlan plan, Expression value) {
-            this(plan, value, null, SynthesizedAttributes.none(), null, Kind.RAW);
+        IntermediateResult(LogicalPlan plan, Expression value) {
+            this(plan, value, null, SynthesizedAttributes.none(), null, Kind.BARE);
         }
 
-        Table(LogicalPlan plan, Expression value, Expression selectorFilter) {
-            this(plan, value, selectorFilter, SynthesizedAttributes.none(), null, Kind.RAW);
+        IntermediateResult(LogicalPlan plan, Expression value, Expression selectorFilter) {
+            this(plan, value, selectorFilter, SynthesizedAttributes.none(), null, Kind.BARE);
         }
 
-        Table(LogicalPlan plan, Expression value, Expression selectorFilter, SynthesizedAttributes labels) {
-            this(plan, value, selectorFilter, labels, null, Kind.RAW);
+        IntermediateResult(LogicalPlan plan, Expression value, Expression selectorFilter, SynthesizedAttributes labels) {
+            this(plan, value, selectorFilter, labels, null, Kind.BARE);
         }
 
         boolean grouped() {
@@ -179,12 +179,12 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         boolean folded() {
-            return kind == Kind.FOLDED;
+            return kind == Kind.CONST;
         }
 
         /** This table rebuilt around a new plan/value, keeping its other properties. */
-        Table with(LogicalPlan plan, Expression value, SynthesizedAttributes labels) {
-            return new Table(plan, value, pendingFilter, labels, step, kind);
+        IntermediateResult with(LogicalPlan plan, Expression value, SynthesizedAttributes labels) {
+            return new IntermediateResult(plan, value, pendingFilter, labels, step, kind);
         }
 
         /** The value as a defined column; only valid on a finished table (pipeline or join result). */
@@ -209,7 +209,8 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
 
     @Override
     protected LogicalPlan rule(PromqlCommand cmd, AnalyzerContext context) {
-        return new Translation(cmd, context, null, InheritedAttributes.unconstrained(), null).translate();
+        Translation run = new Translation(cmd, context, null, InheritedAttributes.unconstrained(), null);
+        return run.translateFinal();
     }
 
     /**
@@ -228,15 +229,17 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         /* The current pipeline evaluation time (default: @timestamp). */
         Expression time
     ) {
-        private Configuration configuration() {
+        // -- interface --
+
+        public Configuration configuration() {
             return analyzer.configuration();
         }
 
-        private Attribute stepAttr() {
+        public Attribute stepAttr() {
             return stepBucketAlias != null ? stepBucketAlias.toAttribute() : cmd.stepAttribute();
         }
 
-        private Translation withScope(InheritedAttributes newScope) {
+        public Translation withScope(InheritedAttributes newScope) {
             return new Translation(cmd, analyzer, stepBucketAlias, newScope, time);
         }
 
@@ -245,51 +248,55 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * {@code demanded} is the label scope the module must produce - the interface the surrounding query compiled
          * against (e.g. an outer {@code by (cluster)} demands the operand materialize {@code cluster} as a column).
          */
-        private Table pipeline(LogicalPlan branch, NameId stepId, NameId valueId, InheritedAttributes demanded) {
+        public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId, InheritedAttributes demanded) {
             Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
-            var run = new Translation(cmd, analyzer, stepBucket(stepId, branchTime), demanded, branchTime);
-            return run.translatePipeline(branch, valueId);
+            var run = new Translation(cmd, analyzer, emitStepBucket(stepId, branchTime), demanded, branchTime);
+            return run.doTranslateIntermediate(branch, valueId);
         }
 
-        LogicalPlan translate() {
+        public LogicalPlan translateFinal() {
             // A vector-matched arithmetic/comparison operator (a <op> on(...)/ignoring(...) [group_left/right] b) or an
             // `and` set operator matches two series pipelines on shared keys, so - like a top-level `or` union - it is
             // emitted as its own top-level combining node (an EqJoin) rather than folded into a single aggregate; nested
-            // matches are handled inside translateBinaryOperator instead.
+            // matches are handled inside doTranslateBinOp instead.
             if (cmd.promqlPlan() instanceof VectorBinaryOperator op && isJoinOperator(op)) {
-                return finishCommand(translateJoin(op).plan(), false);
+                return doFinish(doTranslateBinOpHashJoin(op).plan(), false);
             }
 
             // `or` is the only set operator that adds rows (more series), requiring a top-level multi-branch UnionAll that
-            // cannot compose as a single-value sub-expression; `and`/`unless` translate as joins inside translateNode.
+            // cannot compose as a single-value sub-expression; `and`/`unless` translate as joins inside doTranslateNode.
             // PromQL `or` is left-associative, so flatten the top-level chain into independent branches.
             List<LogicalPlan> branches = new ArrayList<>();
             flattenUnion(cmd.promqlPlan(), branches);
 
             if (branches.size() == 1) {
                 Expression rootTime = cmd.collectEvaluationTimestampForBranch(cmd.promqlPlan());
-                Alias step = canCreateStepBucket() ? stepBucket(cmd.stepId(), rootTime) : null;
+                Alias step = canCreateStepBucket() ? emitStepBucket(cmd.stepId(), rootTime) : null;
                 var run = new Translation(cmd, analyzer, step, InheritedAttributes.unconstrained(), rootTime);
-                Table table = run.translatePipeline(cmd.promqlPlan(), cmd.valueId());
-                return finishCommand(table.plan(), table.folded());
+                IntermediateResult ir = run.doTranslateIntermediate(cmd.promqlPlan(), cmd.valueId());
+                return doFinish(ir.plan(), ir.folded());
             }
             // Compile every branch as its own module (own step/value ids, own shifted evaluation timestamp), then link.
-            return finishCommand(
-                unionPreferLeft(
-                    branches.stream().map(b -> pipeline(b, new NameId(), new NameId(), InheritedAttributes.unconstrained())).toList()
+            return doFinish(
+                doUnion(
+                    branches.stream()
+                        .map(b -> translateIntermediate(b, new NameId(), new NameId(), InheritedAttributes.unconstrained()))
+                        .toList()
                 ),
                 false
             );
         }
+
+        // -- helpers --
 
         /**
          * The command-level coda shared by every root form: project to the command's declared output, drop rows whose
          * value is null (PromQL drops series with missing data; null label columns are valid and survive), and keep only
          * steps within the query range. Folded plans generate their steps within bounds already, so the filter is skipped.
          */
-        private LogicalPlan finishCommand(LogicalPlan plan, boolean folded) {
-            plan = dropNullRows(cmd.source(), projectCommandOutput(plan), cmd.valueAttribute());
-            return folded ? plan : filterStepBounds(plan);
+        private LogicalPlan doFinish(LogicalPlan plan, boolean folded) {
+            plan = dropNullRows(cmd.source(), emitProjection(plan), cmd.valueAttribute());
+            return folded ? plan : emitFilterByStep(plan);
         }
 
         /**
@@ -299,16 +306,16 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * single row per {@code (step, labelset)} group ordered by branch ascending - the leftmost branch's value wins,
          * matching PromQL's {@code a or b} semantics where {@code b} only contributes labelsets absent from {@code a}.
          */
-        private LogicalPlan unionPreferLeft(List<Table> tables) {
+        private LogicalPlan doUnion(List<IntermediateResult> intermediateResults) {
             // Already validated against Fork.MAX_BRANCHES by PromqlCommand.verify; asserted here against regressions.
-            assert Fork.exceedsMaxBranches(tables.size()) == false
-                : "union branch count [" + tables.size() + "] exceeds Fork.MAX_BRANCHES [" + Fork.MAX_BRANCHES + "]";
+            assert Fork.exceedsMaxBranches(intermediateResults.size()) == false
+                : "union branch count [" + intermediateResults.size() + "] exceeds Fork.MAX_BRANCHES [" + Fork.MAX_BRANCHES + "]";
 
             Source source = cmd.source();
-            List<LogicalPlan> branchPlans = new ArrayList<>(tables.size());
-            for (int i = 0; i < tables.size(); i++) {
+            List<LogicalPlan> branchPlans = new ArrayList<>(intermediateResults.size());
+            for (int i = 0; i < intermediateResults.size(); i++) {
                 // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
-                LogicalPlan branchPlan = dropNullRows(source, tables.get(i).plan(), tables.get(i).valueColumn());
+                LogicalPlan branchPlan = dropNullRows(source, intermediateResults.get(i).plan(), intermediateResults.get(i).valueColumn());
                 Alias branchTag = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
                 branchPlans.add(new Eval(source, branchPlan, List.of(branchTag)));
             }
@@ -334,28 +341,28 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
 
         /**
          * Translates one complete series pipeline - a union branch, a join operand, or the whole expression when there is
-         * neither - into a {@link Table} with output {@code [value, step, labels...]}: recursive descent over the AST,
-         * then the shared finishing passes (const folding, filter pushdown, the implicit innermost aggregate, the value
-         * cast, the evaluation-timestamp materialization). The coda ({@link #finishCommand}) is applied by the caller.
+         * neither - into a {@link IntermediateResult} with output {@code [value, step, labels...]}: recursive descent over
+         * the AST, then the shared finishing passes (const folding, filter pushdown, the implicit innermost aggregate, the
+         * value cast, the evaluation-timestamp materialization). The coda ({@link #doFinish}) is applied by the caller.
          */
-        private Table translatePipeline(LogicalPlan branch, NameId valueId) {
-            Table result = foldPureScalar(translateNode(branch));
+        private IntermediateResult doTranslateIntermediate(LogicalPlan branch, NameId valueId) {
+            IntermediateResult result = doInlineScalarEval(doTranslateNode(branch));
 
             var plan = result.plan();
             var valueExpr = result.value();
             // A vector match (nested here) self-filters each operand's own source with that operand's own @timestamp; a
             // combined outer source-time filter would push one operand's @timestamp across both sources - skip over EqJoin.
-            Expression timeFilter = plan.anyMatch(p -> p instanceof EqJoin) ? null : sourceTimeFilter(branch);
+            Expression timeFilter = plan.anyMatch(p -> p instanceof EqJoin) ? null : emitFilterBySourceTime(branch);
             var filter = combineAndNullable(Arrays.asList(result.pendingFilter(), timeFilter));
             if (filter != null) {
-                plan = pushFilterToRelation(plan, filter);
+                plan = mutatePushFilterToRelation(plan, filter);
             }
 
             if (result.folded() == false) {
                 // TimeSeriesAggregate always applies because InstantSelectors adds implicit last_over_time().
                 // TODO: with metric references without last_over_time, a plain Aggregate could do (#141501 discussion).
                 if (result.grouped() == false) {
-                    plan = emitInnermostAggregate(
+                    plan = emitInitialAggregate(
                         plan,
                         SynthesizedAttributes.of(branch.output()),
                         List.of(),
@@ -373,18 +380,25 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             }
 
             // The value column definition: the pipeline's value expression cast to double under the caller's id.
-            Alias value = castValueToDouble(valueExpr, valueId);
+            Alias value = emitCastValueToDouble(valueExpr, valueId);
             plan = new Eval(cmd.source(), plan, List.of(value));
             if (result.folded() == false) {
-                plan = materializeEvaluationTimestamp(plan, branch);
+                plan = mutateInjectTimestampEval(plan, branch);
             }
 
             Attribute stepAttr = stepBucketAlias == null ? null : stepBucketAlias.toAttribute();
-            return new Table(plan, value.toAttribute(), null, result.labels(), stepAttr, result.folded() ? Kind.FOLDED : Kind.GROUPED);
+            return new IntermediateResult(
+                plan,
+                value.toAttribute(),
+                null,
+                result.labels(),
+                stepAttr,
+                result.folded() ? Kind.CONST : Kind.GROUPED
+            );
         }
 
         /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
-        private Table foldPureScalar(Table result) {
+        private IntermediateResult doInlineScalarEval(IntermediateResult result) {
             Attribute stepAttr = cmd.stepAttribute();
             if (result.folded()
                 || cmd.start().value() == null
@@ -394,22 +408,22 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             var plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
             var step = plan.output().getFirst();
             var value = result.value().transformUp(Attribute.class, attr -> attr.semanticEquals(stepAttr) ? step : attr);
-            return new Table(plan, value, result.pendingFilter(), result.labels(), null, Kind.FOLDED);
+            return new IntermediateResult(plan, value, result.pendingFilter(), result.labels(), null, Kind.CONST);
         }
 
         /**
          * Recursively translates a PromQL plan node. The source relation {@code cmd.child()} is the leaf at the bottom of
          * the produced subtree; the PromQL tree is walked top-down and the ESQL plan assembled bottom-up on the way back.
          */
-        private Table translateNode(LogicalPlan node) {
+        private IntermediateResult doTranslateNode(LogicalPlan node) {
             return switch (node) {
-                case AcrossSeriesAggregate agg -> translateAcrossSeriesAggregate(agg);
-                case HistogramQuantile histogramQuantile -> translateHistogramQuantile(histogramQuantile);
-                case ScalarConversionFunction scalar -> translateScalarConversion(scalar);
-                case PromqlFunctionCall functionCall -> translateFunctionCall(functionCall);
-                case ScalarFunction scalarFunction -> translateScalarFunction(scalarFunction);
-                case VectorBinaryOperator binaryOp -> translateBinaryOperator(binaryOp);
-                case Selector selector -> translateSelector(selector);
+                case AcrossSeriesAggregate agg -> doTranslateXSeriesAgg(agg);
+                case HistogramQuantile histogramQuantile -> doTranslateHq(histogramQuantile);
+                case ScalarConversionFunction scalar -> doTranslateScalarConversion(scalar);
+                case PromqlFunctionCall functionCall -> doTranslateFunc(functionCall);
+                case ScalarFunction scalarFunction -> doTranslateScalarFunc(scalarFunction);
+                case VectorBinaryOperator binaryOp -> doTranslateBinOp(binaryOp);
+                case Selector selector -> doTranslateSelector(selector);
                 default -> throw new QlIllegalArgumentException("Unsupported PromQL plan node: {}", node);
             };
         }
@@ -418,7 +432,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * Expressions compose lazily up the tree until they cross an aggregation boundary: once the plan below is
          * aggregated, the expression must materialize as the value column (an Eval) so parents reference it by attribute.
          */
-        private Table mapValue(Table t, Expression value, SynthesizedAttributes labels) {
+        private IntermediateResult doMapValue(IntermediateResult t, Expression value, SynthesizedAttributes labels) {
             if (t.grouped() == false) {
                 return t.with(t.plan(), value, labels);
             }
@@ -434,10 +448,10 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * folds each grouping back up. Only {@code AcrossSeriesAggregate} creates plan-level aggregation nodes;
          * within-series aggregates and function calls lower to expressions folded into the aggregate.
          */
-        private Table translateAcrossSeriesAggregate(AcrossSeriesAggregate agg) {
+        private IntermediateResult doTranslateXSeriesAgg(AcrossSeriesAggregate agg) {
             // Descend: narrow the inherited scope and hand it to the child.
             var narrowed = inheritedGrouping(agg, scope);
-            Table child = withScope(narrowed).translateNode(agg.child());
+            IntermediateResult child = withScope(narrowed).doTranslateNode(agg.child());
             if (child.folded()) {
                 return child;
             }
@@ -445,19 +459,25 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             // (sum, max, etc.) from the PromQL registry.
             var shape = synthesizedGrouping(agg, child);
             var promqlCtx = new PromqlContext(time, AggregateFunction.NO_WINDOW, stepAttr(), configuration());
-            return aggregate(child, child.plan(), shape, narrowed.pathExclusions(), agg.buildEsqlFunction(child.value(), promqlCtx));
+            return doTranslateAgg(child, child.plan(), shape, narrowed.pathExclusions(), agg.buildEsqlFunction(child.value(), promqlCtx));
         }
 
         /** The aggregate combinator: regroups a grouped table, or emits the innermost `_timeseries` aggregate over a raw one. */
-        private Table aggregate(Table child, LogicalPlan plan, SynthesizedAttributes labels, List<Attribute> excl, Expression agg) {
+        private IntermediateResult doTranslateAgg(
+            IntermediateResult child,
+            LogicalPlan plan,
+            SynthesizedAttributes labels,
+            List<Attribute> excl,
+            Expression agg
+        ) {
             LogicalPlan result = child.grouped()
-                ? emitOuterAggregate(plan, labels, agg)
-                : emitInnermostAggregate(plan, labels, excl, List.of(), agg);
-            return new Table(result, valueColumn(result), child.pendingFilter(), labels, child.step(), Kind.GROUPED);
+                ? emitIntermediateOrFinalAggregate(plan, labels, agg)
+                : emitInitialAggregate(plan, labels, excl, List.of(), agg);
+            return new IntermediateResult(result, valueColumn(result), child.pendingFilter(), labels, child.step(), Kind.GROUPED);
         }
 
-        private Table translateHistogramQuantile(HistogramQuantile hq) {
-            Table child = withScope(histogramQuantileChildLabels(hq)).translateNode(hq.child());
+        private IntermediateResult doTranslateHq(HistogramQuantile hq) {
+            IntermediateResult child = withScope(hqChildLabels(hq)).doTranslateNode(hq.child());
             if (child.folded()) {
                 return child;
             }
@@ -466,7 +486,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             // only at this point in planning - are regular value transformations.
             if (child.value().resolved() && child.value().dataType().isHistogram()) {
                 var definition = PromqlHistogramQuantile.PROMQL_DEFINITION;
-                return translateFunctionCall(new ValueTransformationFunction(hq.source(), hq.child(), definition, hq.parameters()));
+                return doTranslateFunc(new ValueTransformationFunction(hq.source(), hq.child(), definition, hq.parameters()));
             }
 
             LogicalPlan childPlan = child.plan();
@@ -480,12 +500,12 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
                 SynthesizedAttributes exportLabels = preserveTimeseries(child.labels(), hq.child().output());
                 LogicalPlan filteredChild = new Filter(hq.source(), childPlan, Literal.FALSE);
                 Expression emptyResult = new Values(hq.source(), new Literal(hq.source(), null, DataType.DOUBLE));
-                return aggregate(child, filteredChild, exportLabels, List.of(), emptyResult);
+                return doTranslateAgg(child, filteredChild, exportLabels, List.of(), emptyResult);
             }
 
             if (child.grouped() == false) {
-                childPlan = emitInnermostAggregate(childPlan, child.labels(), List.of(upperBound), List.of(), child.value());
-                child = new Table(
+                childPlan = emitInitialAggregate(childPlan, child.labels(), List.of(upperBound), List.of(), child.value());
+                child = new IntermediateResult(
                     childPlan,
                     valueColumn(childPlan),
                     child.pendingFilter(),
@@ -503,7 +523,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             SynthesizedAttributes exportLabels = SynthesizedAttributes.foldExcluding(List.of(upperBound), child.labels());
             Expression count = new ToDouble(hq.source(), child.value());
             Expression quantile = new PromqlHistogramQuantile(hq.source(), count, upperBound, hq.quantile());
-            return aggregate(child, childPlan, exportLabels, List.of(), quantile);
+            return doTranslateAgg(child, childPlan, exportLabels, List.of(), quantile);
         }
 
         /**
@@ -512,7 +532,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * keys; for the full universe the enumerated dimensions stand in for it. With no concrete dimensions and no
          * {@code le}, fall back to the raw child output so its {@code _timeseries} identity survives.
          */
-        private InheritedAttributes histogramQuantileChildLabels(HistogramQuantile hq) {
+        private InheritedAttributes hqChildLabels(HistogramQuantile hq) {
             List<Attribute> identity = concreteDimensions(hq.child().output());
             Attribute upperBound = findByLabelName(cmd.child().output(), HistogramQuantile.LE_LABEL);
             if (upperBound != null) {
@@ -522,18 +542,18 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** scalar(): collapse to one value per step, e.g. scalar(sum by (cluster) (metric)). */
-        private Table translateScalarConversion(ScalarConversionFunction scalarFunc) {
-            Table child = translateNode(scalarFunc.child());
+        private IntermediateResult doTranslateScalarConversion(ScalarConversionFunction scalarFunc) {
+            IntermediateResult child = doTranslateNode(scalarFunc.child());
             if (child.value().foldable()) {
-                return new Table(child.plan(), new ToDouble(scalarFunc.source(), child.value()), child.pendingFilter());
+                return new IntermediateResult(child.plan(), new ToDouble(scalarFunc.source(), child.value()), child.pendingFilter());
             }
             Expression scalarExpr = new Scalar(scalarFunc.source(), child.value());
-            return aggregate(child, child.plan(), SynthesizedAttributes.none(), List.of(), scalarExpr);
+            return doTranslateAgg(child, child.plan(), SynthesizedAttributes.none(), List.of(), scalarExpr);
         }
 
         /** Translates a generic PromQL function call (rate, ceil, abs, etc.) into an expression over the child's value. */
-        private Table translateFunctionCall(PromqlFunctionCall functionCall) {
-            Table child = translateNode(functionCall.child());
+        private IntermediateResult doTranslateFunc(PromqlFunctionCall functionCall) {
+            IntermediateResult child = doTranslateNode(functionCall.child());
             if (child.folded()) {
                 return child;
             }
@@ -542,112 +562,182 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
                 window = isImplicitRangePlaceholder(rangeSelector.range()) ? cmd.resolveImplicitRangeWindow() : rangeSelector.range();
             }
             var promqlCtx = new PromqlContext(time, window, stepAttr(), configuration());
-            return mapValue(child, functionCall.buildEsqlFunction(child.value(), promqlCtx), child.labels());
+            return doMapValue(child, functionCall.buildEsqlFunction(child.value(), promqlCtx), child.labels());
         }
 
         /** Translates a scalar function (time(), etc.): an expression over the unchanged source. */
-        private Table translateScalarFunction(ScalarFunction scalarFunction) {
+        private IntermediateResult doTranslateScalarFunc(ScalarFunction scalarFunction) {
             var function = scalarFunction.buildEsqlFunction(new PromqlContext(cmd.timestamp(), null, cmd.stepAttribute(), configuration()));
-            return new Table(cmd.child(), function);
+            return new IntermediateResult(cmd.child(), function);
         }
 
         /**
          * Vector-vector operators are vector matches - bare ones match 1:1 on the shared labels, exactly like an empty
-         * {@code ignoring()} - and go through the {@link #join} over independently compiled operands. A scalar operand
+         * {@code ignoring()} - and go through the {@link #doJoin} over independently compiled operands. A scalar operand
          * has no labelset to match; it applies elementwise, composed as an expression over the vector side's frame.
          * A nested {@code or} keeps the legacy expression-merge path.
          */
-        private Table translateBinaryOperator(VectorBinaryOperator binaryOp) {
+        private IntermediateResult doTranslateBinOp(VectorBinaryOperator binaryOp) {
             boolean nestedUnion = binaryOp instanceof VectorBinarySet set && set.op() == VectorBinarySet.SetOp.UNION;
             if (nestedUnion == false && (hasVectorMatch(binaryOp) || (isScalar(binaryOp.left()) || isScalar(binaryOp.right())) == false)) {
-                return translateJoin(binaryOp);
+                return doTranslateBinOpHashJoin(binaryOp);
             }
-            return translateMerge(binaryOp);
+            return doTranslateBinOpAgg(binaryOp);
         }
 
         /** The scalar fusion path: compose the operator as an expression over one shared frame, no matching involved. */
-        private Table translateMerge(VectorBinaryOperator binaryOp) {
-            Table left = translateNode(binaryOp.left());
+        private IntermediateResult doTranslateBinOpAgg(VectorBinaryOperator binaryOp) {
+            IntermediateResult left = doTranslateNode(binaryOp.left());
             Expression leftExpr = new ToDouble(left.value().source(), left.value());
             if (binaryOp instanceof VectorBinaryComparison comp && comp.filterMode()) {
                 return left.with(left.plan(), leftExpr, left.labels());
             }
 
-            Table right = translateNode(binaryOp.right());
+            IntermediateResult right = doTranslateNode(binaryOp.right());
             Expression rightExpr = new ToDouble(right.value().source(), right.value());
             Expression binaryExpr = binaryOp.binaryOp().asFunction().create(binaryOp.source(), leftExpr, rightExpr, configuration());
 
             LogicalPlan plan = left.grouped() ? left.plan() : right.plan();
             Expression filter = combineAndNullable(Arrays.asList(left.pendingFilter(), right.pendingFilter()));
             SynthesizedAttributes shape = left.labels().hasDeclared() ? left.labels() : right.labels();
-            Kind kind = left.grouped() || right.grouped() ? Kind.GROUPED : Kind.RAW;
-            return mapValue(new Table(plan, null, filter, shape, null, kind), binaryExpr, shape);
+            Kind kind = left.grouped() || right.grouped() ? Kind.GROUPED : Kind.BARE;
+            return doMapValue(new IntermediateResult(plan, null, filter, shape, null, kind), binaryExpr, shape);
         }
 
         /**
-         * Translates a vector-matched join operator into an {@link EqJoin}, mirroring {@link #unionPreferLeft}: each
+         * Translates a vector-matched join operator into an {@link EqJoin}, mirroring {@link #doUnion}: each
          * operand becomes an independent, self-contained series pipeline, joined on shared {@code step} + label keys, and
          * the result value is computed on the joined rows. The operators differ only in what the join keeps and how the
          * value is computed: arithmetic/comparison copy the build's value as an added field and compute
          * {@code left <op> right} (filter-mode comparison keeps the left value and filters); {@code and} is a semi-join
          * that reduces the build to its distinct keys, adds no build columns, and keeps the left value.
          */
-        private Table translateJoin(VectorBinaryOperator binaryOp) {
-            // Each operand table already carries a distinct value column name assigned in translateJoinOperand. Matched
+        private IntermediateResult doTranslateBinOpHashJoin(VectorBinaryOperator binaryOp) {
+            // Each operand table already carries a distinct value column name assigned in doTranslateJoinOperand. Matched
             // operands declare their labels through their own inner aggregates and compile unconstrained; bare 1:1
             // operands inherit the demanded scope so they materialize the label columns the surrounding query groups by.
             InheritedAttributes demanded = hasVectorMatch(binaryOp) ? InheritedAttributes.unconstrained() : scope;
-            return join(translateJoinOperand(binaryOp.left(), demanded), translateJoinOperand(binaryOp.right(), demanded), binaryOp);
+            // Match keys must exist as concrete join key columns, but an operand's identity may be opaque (a bare
+            // selector or a `without` aggregation packs it into `_timeseries`); demand the key labels - and the group
+            // modifier labels the result must carry - from both operand compilations so each materializes them where
+            // its aggregation shape allows.
+            if (hasVectorMatch(binaryOp)) {
+                var required = new ArrayList<>(matchKeyNames(binaryOp.match(), binaryOp.left(), binaryOp.right()));
+                required.addAll(binaryOp.match().groupingLabels());
+                demanded = demanded.including(sourceLabels(required));
+            }
+            return doJoin(doTranslateJoinOperand(binaryOp.left(), demanded), doTranslateJoinOperand(binaryOp.right(), demanded), binaryOp);
+        }
+
+        /** The concrete source dimensions backing the given label names; a label with no backing dimension resolves to nothing. */
+        private List<Attribute> sourceLabels(Collection<String> names) {
+            List<Attribute> dimensions = concreteDimensions(cmd.child().output());
+            List<Attribute> labels = new ArrayList<>(names.size());
+            for (String name : names) {
+                Attribute dimension = findByLabelName(dimensions, name);
+                if (dimension != null) {
+                    labels.add(dimension);
+                }
+            }
+            return labels;
         }
 
         /** The join combinator over two independently compiled operand tables. */
-        private Table join(Table lhs, Table rhs, VectorBinaryOperator binaryOp) {
+        private IntermediateResult doJoin(IntermediateResult lhs, IntermediateResult rhs, VectorBinaryOperator binaryOp) {
             // A bare operator is 1:1 vector matching on all shared labels: an empty ignoring().
             var match = binaryOp.match() != null
                 ? binaryOp.match()
                 : new VectorMatch(VectorMatch.Filter.NONE, Set.of(), VectorMatch.Joining.NONE, Set.of());
             // The "one"/build side must have unique keys and becomes the join's right; group_right swaps the sides.
-            Table probe = match.grouping() == VectorMatch.Joining.RIGHT ? rhs : lhs;
-            Table build = match.grouping() == VectorMatch.Joining.RIGHT ? lhs : rhs;
+            IntermediateResult probe = match.grouping() == VectorMatch.Joining.RIGHT ? rhs : lhs;
+            IntermediateResult build = match.grouping() == VectorMatch.Joining.RIGHT ? lhs : rhs;
+            LogicalPlan probePlan = probe.plan();
+            LogicalPlan buildPlan = build.plan();
 
-            // Equi-join keys: step + the on/ignoring label columns present on both operands. An on(...) label missing from
-            // either side is an error; an ignoring(...) non-shared label simply does not participate.
+            // Equi-join keys: step + the match key labels (see matchKeyNames) present on the operands. A key label may
+            // have no column on an operand (grouped away by its aggregation, or not a dimension of the source at all);
+            // PromQL matches an absent label as the empty string, so a label absent from both sides cannot discriminate
+            // and drops out of the key set, while a label absent from one side is null-filled there and matches only
+            // what the other side leaves null. Many-to-many degradations this permits (e.g. on() over multi-series
+            // operands) surface as the runtime's unique-build-key error, mirroring Prometheus's execution-time error.
+            List<String> keyNames = matchKeyNames(match, binaryOp.left(), binaryOp.right());
             List<Attribute> probeFields = new ArrayList<>(List.of(probe.step()));
             List<Attribute> buildFields = new ArrayList<>(List.of(build.step()));
-            if (match.filter() == VectorMatch.Filter.ON) {
-                for (String label : match.filterLabels()) {
-                    Attribute p = findByLabelName(probe.plan().output(), label);
-                    Attribute b = findByLabelName(build.plan().output(), label);
-                    if (p == null || b == null) {
-                        throw new VerificationException(
-                            "vector matching on(...) label [{}] must be a grouping label of both operands",
-                            label
-                        );
+            List<Alias> absentLabels = new ArrayList<>();
+            if (match.filter() != VectorMatch.Filter.NONE) {
+                List<Alias> probeFillers = new ArrayList<>();
+                List<Alias> buildFillers = new ArrayList<>();
+                for (String label : keyNames) {
+                    Attribute probeKey = findByLabelName(probePlan.output(), label);
+                    Attribute buildKey = findByLabelName(buildPlan.output(), label);
+                    if (probeKey == null && buildKey == null) {
+                        // on(...) declares the label in the operator's output shape (see VectorBinaryOperator.output),
+                        // so surface it as a null result column - PromQL's empty value on every matched pair. An
+                        // ignoring(...) key comes from an operand's declared labels, so at least one side resolves.
+                        if (match.filter() == VectorMatch.Filter.ON) {
+                            absentLabels.add(new Alias(cmd.source(), label, new Literal(cmd.source(), null, DataType.KEYWORD)));
+                        }
+                        continue;
                     }
-                    probeFields.add(p);
-                    buildFields.add(b);
+                    if (probeKey == null) {
+                        probeKey = nullKey(label, buildKey.dataType(), probeFillers);
+                    }
+                    if (buildKey == null) {
+                        buildKey = nullKey(label, probeKey.dataType(), buildFillers);
+                    }
+                    probeFields.add(probeKey);
+                    buildFields.add(buildKey);
+                }
+                if (probeFillers.isEmpty() == false) {
+                    probePlan = new Eval(cmd.source(), probePlan, probeFillers);
+                }
+                if (buildFillers.isEmpty() == false) {
+                    buildPlan = new Eval(cmd.source(), buildPlan, buildFillers);
                 }
             } else {
                 for (Attribute probeAttr : probe.labelColumns().subtract(a -> match.filterLabels().contains(a.name()))) {
-                    Attribute buildAttr = findByLabelName(build.plan().output(), probeAttr.name());
+                    Attribute buildAttr = findByLabelName(buildPlan.output(), probeAttr.name());
                     if (buildAttr != null) {
                         probeFields.add(probeAttr);
                         buildFields.add(buildAttr);
                     }
                 }
             }
-            // The build's non-key columns (its value plus any group-modifier labels), copied onto surviving probe rows by
-            // a full join; the semi-join adds none.
-            List<Attribute> added = new ArrayList<>(AttributeSet.of(build.plan().output()).subtract(AttributeSet.of(buildFields)));
+            // The build columns copied onto surviving probe rows by the full join: its value plus the group modifier
+            // labels (group_left/group_right (labels...)). The rest of the build's shape - including an opaque packed
+            // identity - stays behind, matching PromQL where the result carries the probe side's labelset; the
+            // semi-join adds none. A copied label overwrites the probe's own column of the same name (PromQL group
+            // modifier semantics); one the build cannot produce is left to the probe's own column, or null-filled when
+            // neither side has it. A modifier label that is also a join key is already equal on the probe side. The
+            // list follows the build's output order, which is also the physical layout the join operator copies from.
+            var copiedBuilder = AttributeSet.builder().add(build.valueColumn());
+            var shadowedBuilder = AttributeSet.builder();
+            for (String label : match.groupingLabels()) {
+                if (keyNames.contains(label)) {
+                    continue;
+                }
+                Attribute copied = findByLabelName(buildPlan.output(), label);
+                Attribute own = findByLabelName(probePlan.output(), label);
+                if (copied != null) {
+                    copiedBuilder.add(copied);
+                    if (own != null) {
+                        shadowedBuilder.add(own);
+                    }
+                } else if (own == null) {
+                    absentLabels.add(new Alias(cmd.source(), label, new Literal(cmd.source(), null, DataType.KEYWORD)));
+                }
+            }
+            var copiedColumns = copiedBuilder.build();
+            List<Attribute> added = new ArrayList<>(buildPlan.output().stream().filter(copiedColumns::contains).toList());
 
             // lhs/rhs are in operand order, so the result reads left <op> right directly regardless of the group_right
-            // swap. Both values are carried through the join output and materialised by the Eval finishJoin puts on top.
+            // swap. Both values are carried through the join output and materialised by the value Eval placed on top below.
             Expression lhsExpr = new ToDouble(lhs.value().source(), lhs.value());
             Expression rhsExpr = new ToDouble(rhs.value().source(), rhs.value());
 
             // Full join for arithmetic/comparison; 1:1 unless group_left/group_right declared a "many" side.
             boolean oneToOne = match.grouping() == VectorMatch.Joining.NONE;
-            EqJoin fullJoin = new EqJoin(cmd.source(), probe.plan(), build.plan(), probeFields, buildFields, added, oneToOne);
+            EqJoin fullJoin = new EqJoin(cmd.source(), probePlan, buildPlan, probeFields, buildFields, added, oneToOne);
 
             // What each operator keeps and computes: `and` is a semi-join over the build's distinct keys (EqJoin rejects
             // duplicate build keys; many probe rows may share one, so it is not 1:1) whose result is the left value,
@@ -659,8 +749,8 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             switch (binaryOp) {
                 case VectorBinarySet ignored -> {
                     var keys = new ArrayList<NamedExpression>(buildFields);
-                    var distinct = new Aggregate(build.plan().source(), build.plan(), new ArrayList<>(keys), keys);
-                    join = new EqJoin(cmd.source(), probe.plan(), distinct, probeFields, buildFields, List.of(), false);
+                    var distinct = new Aggregate(buildPlan.source(), buildPlan, new ArrayList<>(keys), keys);
+                    join = new EqJoin(cmd.source(), probePlan, distinct, probeFields, buildFields, List.of(), false);
                 }
                 case VectorBinaryComparison comparison -> {
                     Expression compare = comparison.op().asFunction().create(binaryOp.source(), lhsExpr, rhsExpr, configuration());
@@ -680,7 +770,9 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             // value id for its own result, so sharing it would collide in the execution layout; re-aliased back by name.
             Alias stepAlias = new Alias(probe.step().source(), probe.step().name(), probe.step(), cmd.stepId());
             Alias valueAlias = new Alias(binaryOp.source(), cmd.valueColumnName(), result, new NameId());
-            LogicalPlan plan = new Eval(cmd.source(), join, List.of(valueAlias, stepAlias));
+            List<Alias> evalFields = new ArrayList<>(List.of(valueAlias, stepAlias));
+            evalFields.addAll(absentLabels);
+            LogicalPlan plan = new Eval(cmd.source(), join, evalFields);
             if (filter != null) {
                 plan = new Filter(binaryOp.source(), plan, filter);
             }
@@ -689,13 +781,21 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             // single unambiguous ones for the null filter and the command projection; keep the join keys/labels. The
             // surviving match labels stay exposed so an outer aggregation (nested case) knows what to group by.
             List<Attribute> projected = new ArrayList<>(List.of(valueAlias.toAttribute(), stepAlias.toAttribute()));
-            var operandColumns = AttributeSet.of(probe.valueColumn(), build.valueColumn(), probe.step());
+            absentLabels.forEach(a -> projected.add(a.toAttribute()));
+            var operandColumns = AttributeSet.of(probe.valueColumn(), build.valueColumn(), probe.step()).combine(shadowedBuilder.build());
             projected.addAll(AttributeSet.of(join.output()).subtract(operandColumns));
             plan = new Project(cmd.source(), plan, projected);
             // Matched joins expose the labels the match declares; a bare join's AST shape is unreliable (operands differing
             // only by metric name predict an empty set), so expose what was actually built: the plan's label columns.
             var joinedLabels = hasVectorMatch(binaryOp) ? SynthesizedAttributes.of(binaryOp.output()) : synthesizedLabels(plan);
-            return new Table(plan, valueAlias.toAttribute(), null, joinedLabels, stepAlias.toAttribute(), Kind.GROUPED);
+            return new IntermediateResult(plan, valueAlias.toAttribute(), null, joinedLabels, stepAlias.toAttribute(), Kind.GROUPED);
+        }
+
+        /** A null-valued stand-in for a join key label an operand cannot produce: PromQL's "absent label is empty". */
+        private Attribute nullKey(String label, DataType type, List<Alias> fillers) {
+            Alias filler = new Alias(cmd.source(), label, new Literal(cmd.source(), null, type));
+            fillers.add(filler);
+            return filler.toAttribute();
         }
 
         /**
@@ -705,11 +805,14 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * shared map into a disjoint id-space; the fork also gets a unique value column name so both operands carry
          * distinct names into the join.
          */
-        private Table translateJoinOperand(LogicalPlan operand, InheritedAttributes demanded) {
+        private IntermediateResult doTranslateJoinOperand(LogicalPlan operand, InheritedAttributes demanded) {
             Map<NameId, NameId> ids = new HashMap<>();
             LogicalPlan forkedChild = cmd.child().transformExpressionsDown(Expression.class, e -> reidExpr(e, ids));
             LogicalPlan forkedFragment = operand.transformExpressionsDown(Expression.class, e -> reidExpr(e, ids));
             Expression forkedTimestamp = cmd.timestamp() == null ? null : reidExpr(cmd.timestamp(), ids);
+            // The demand names columns of this operand's compilation unit: re-id it through the same map so a demanded
+            // source dimension binds to the forked relation's attribute instead of dangling in the original id-space.
+            InheritedAttributes forkedDemand = demanded.mapped(a -> (Attribute) reidExpr(a, ids));
             PromqlCommand fork = new PromqlCommand(
                 cmd.source(),
                 forkedChild,
@@ -724,23 +827,28 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             );
             // Use the fork's own step/value ids: a join nested inside the operand re-aliases its surviving step to the
             // (fork) command step id, so the operand's step bucket must carry that same id for the plan to line up.
-            return new Translation(fork, analyzer, null, null, null).pipeline(fork.promqlPlan(), fork.stepId(), fork.valueId(), demanded);
+            return new Translation(fork, analyzer, null, null, null).translateIntermediate(
+                fork.promqlPlan(),
+                fork.stepId(),
+                fork.valueId(),
+                forkedDemand
+            );
         }
 
         /** Translates a selector (instant, range, or literal); label matchers lower to a pending filter predicate. */
-        private Table translateSelector(Selector selector) {
+        private IntermediateResult doTranslateSelector(Selector selector) {
             LogicalPlan input = cmd.child();
             LogicalPlan foldedPlan = PromqlLogicalPlanBuilder.tryFoldRelation(cmd, input);
             Expression matcher = lowerMatchers(selector.source(), selector.labels(), selector.labelMatchers(), configuration());
 
             if (selector instanceof LiteralSelector literalSelector) {
                 return foldedPlan != null
-                    ? new Table(foldedPlan, literalSelector.literal(), matcher, SynthesizedAttributes.none(), null, Kind.FOLDED)
-                    : new Table(input, literalSelector.literal(), matcher, SynthesizedAttributes.none());
+                    ? new IntermediateResult(foldedPlan, literalSelector.literal(), matcher, SynthesizedAttributes.none(), null, Kind.CONST)
+                    : new IntermediateResult(input, literalSelector.literal(), matcher, SynthesizedAttributes.none());
             }
             if (foldedPlan != null) {
                 var empty = new LocalRelation(cmd.source(), List.of(cmd.valueAttribute(), cmd.stepAttribute()), EmptyLocalSupplier.EMPTY);
-                return new Table(empty, Literal.NULL, null, SynthesizedAttributes.none(), null, Kind.FOLDED);
+                return new IntermediateResult(empty, Literal.NULL, null, SynthesizedAttributes.none(), null, Kind.CONST);
             }
 
             // An instant selector maps to LastOverTime to get the latest sample per time series.
@@ -748,14 +856,14 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
                 ? new LastOverTime(selector.source(), selector.series(), AggregateFunction.NO_WINDOW, time)
                 : selector.series();
             // Non-literal selectors reflect the inherited scope back up; EsRelation must have the required dimensions.
-            return new Table(input, expr, matcher, scope.reflect());
+            return new IntermediateResult(input, expr, matcher, scope.reflect());
         }
 
         /**
          * The innermost aggregate: its child is the leaf selector, so it owns the physical {@code _timeseries} grouping
          * and translates against its own scope, excluding every dimension dropped on the way down (the path exclusions).
          */
-        private LogicalPlan emitInnermostAggregate(
+        private LogicalPlan emitInitialAggregate(
             LogicalPlan plan,
             SynthesizedAttributes labels,
             List<Attribute> excl,
@@ -822,7 +930,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** Outer aggregation over an already-aggregated child: a packed WITHOUT regroup or a plain BY/NONE regroup. */
-        private LogicalPlan emitOuterAggregate(LogicalPlan plan, SynthesizedAttributes labels, Expression aggExpr) {
+        private LogicalPlan emitIntermediateOrFinalAggregate(LogicalPlan plan, SynthesizedAttributes labels, Expression aggExpr) {
             NamedExpression value = new Alias(aggExpr.source(), cmd.valueColumnName(), aggExpr);
             var translation = labels.translate(plan.output());
             return labels.hasExclusions() ? emitPackedRegroup(plan, translation, value) : emitPlainRegroup(plan, translation, value);
@@ -883,7 +991,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
                 for (var missing : translation.absent()) {
                     // Surface a passthrough label that exists under its backing field name (labels.X -> X); only truly
                     // absent labels are null-filled. Mirrors Prometheus, where a BY label not present is dropped/empty.
-                    var alias = aliasExistingPromqlLabel(plan, missing);
+                    var alias = emitAlias(plan, missing);
                     missingAliases.add(alias);
                     keys.add(alias.toAttribute());
                 }
@@ -894,13 +1002,13 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
             return new Aggregate(cmd.source(), plan, groupings(step, keys), aggregates(value, step, keys));
         }
 
-        private Alias aliasExistingPromqlLabel(LogicalPlan plan, Attribute attribute) {
+        private Alias emitAlias(LogicalPlan plan, Attribute attribute) {
             Attribute existing = findByLabelName(plan.output(), canonicalName(attribute));
             return existing == null ? nullAlias(attribute) : new Alias(cmd.source(), attribute.name(), existing, attribute.id());
         }
 
         /** Projects the plan to the command's declared output, re-aliasing columns that match by name but not by id. */
-        private LogicalPlan projectCommandOutput(LogicalPlan plan) {
+        private LogicalPlan emitProjection(LogicalPlan plan) {
             var lookupMap = new HashMap<String, Attribute>();
             for (var attr : plan.output()) {
                 lookupMap.put(attr.name(), attr);
@@ -923,7 +1031,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** Keeps only steps within the query range; step labels are anchored at {@code start} and offset-independent. */
-        private LogicalPlan filterStepBounds(LogicalPlan plan) {
+        private LogicalPlan emitFilterByStep(LogicalPlan plan) {
             var source = cmd.source();
             var step = cmd.stepAttribute();
             var start = cmd.start();
@@ -938,7 +1046,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * evaluation timestamp) so it can push down to the index; the branch offset is instead folded into the bounds.
          * Expressing it over the shifted timestamp while also adjusting the bounds would apply the offset twice.
          */
-        private Expression sourceTimeFilter(LogicalPlan branch) {
+        private Expression emitFilterBySourceTime(LogicalPlan branch) {
             if (cmd.start().value() == null || cmd.end().value() == null) {
                 return null;
             }
@@ -952,7 +1060,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** Adds an Eval on top of the source relation materializing the evaluation timestamp (@timestamp + offset). */
-        private LogicalPlan materializeEvaluationTimestamp(LogicalPlan plan, LogicalPlan branch) {
+        private LogicalPlan mutateInjectTimestampEval(LogicalPlan plan, LogicalPlan branch) {
             if (time instanceof ReferenceAttribute ref && cmd.timestampColumnName().equals(ref.name())) {
                 var offset = Literal.timeDuration(cmd.source(), cmd.collectFirstOffsetForBranch(branch));
                 var shifted = new Add(cmd.source(), cmd.timestamp(), offset, configuration());
@@ -963,7 +1071,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** Pushes the label filter down to the EsRelation, combining with an existing relation filter. */
-        private LogicalPlan pushFilterToRelation(LogicalPlan plan, Expression filterCondition) {
+        private LogicalPlan mutatePushFilterToRelation(LogicalPlan plan, Expression filterCondition) {
             return plan.transformUp(LogicalPlan.class, p -> {
                 if (p instanceof Filter f && f.child() instanceof EsRelation) {
                     return new Filter(f.source(), f.child(), new And(f.source(), f.condition(), filterCondition));
@@ -975,7 +1083,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
 
         /** The value column definition: the pipeline's value expression, cast to double unless it provably is one. */
-        private Alias castValueToDouble(Expression valueExpr, NameId valueId) {
+        private Alias emitCastValueToDouble(Expression valueExpr, NameId valueId) {
             if ((valueExpr instanceof Attribute == false && valueExpr.resolved() && valueExpr.dataType() == DataType.DOUBLE) == false) {
                 valueExpr = new ToDouble(cmd.source(), valueExpr);
             }
@@ -987,7 +1095,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
          * derived from the (possibly offset-shifted) evaluation timestamp - so an {@code offset} shifts which samples
          * fall into each fixed output bucket without moving the buckets. {@code stepId} names the synthetic column.
          */
-        private Alias stepBucket(NameId stepId, Expression time) {
+        private Alias emitStepBucket(NameId stepId, Expression time) {
             Expression size;
             Expression start;
             Expression end;
@@ -1012,7 +1120,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         }
     }
 
-    // -- pure helpers, independent of the running translation --
+    // -- helpers --
 
     private static InheritedAttributes inheritedGrouping(AcrossSeriesAggregate agg, InheritedAttributes scope) {
         return switch (agg.grouping()) {
@@ -1022,7 +1130,7 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
         };
     }
 
-    private static SynthesizedAttributes synthesizedGrouping(AcrossSeriesAggregate agg, Table child) {
+    private static SynthesizedAttributes synthesizedGrouping(AcrossSeriesAggregate agg, IntermediateResult child) {
         return switch (agg.grouping()) {
             case BY -> SynthesizedAttributes.foldIncluding(agg.output(), child.labels());
             case WITHOUT -> SynthesizedAttributes.foldExcluding(agg.groupings(), child.labels());
@@ -1052,6 +1160,27 @@ public final class TranslatePromqlToEsqlPlan extends AnalyzerRules.Parameterized
     /** A binary operator translated to an {@link EqJoin}: arithmetic/comparison with on/ignoring matching, or {@code and}. */
     private static boolean isJoinOperator(VectorBinaryOperator op) {
         return op instanceof VectorBinarySet set ? set.op() == VectorBinarySet.SetOp.INTERSECT : hasVectorMatch(op);
+    }
+
+    /**
+     * The label names a vector match keys on. {@code on(...)} names them explicitly; {@code ignoring(...)} keys on
+     * every label the operands declare, minus the ignored ones - an opaque operand (a bare selector or a `without`
+     * aggregation) declares only its packed {@code _timeseries} identity and contributes no names, so the other
+     * side's declared labels define the key set. Two opaque ignoring operands therefore key on {@code step} alone;
+     * matching them on the packed identity itself is not supported yet.
+     */
+    private static List<String> matchKeyNames(VectorMatch match, LogicalPlan left, LogicalPlan right) {
+        if (match.filter() == VectorMatch.Filter.ON) {
+            return List.copyOf(match.filterLabels());
+        }
+        List<String> names = new ArrayList<>();
+        for (Attribute attr : PromqlAttributesTranslationContext.union(left.output(), right.output())) {
+            String name = canonicalName(attr);
+            if (isTimeSeriesAttributeName(attr.name()) == false && match.filterLabels().contains(name) == false) {
+                names.add(name);
+            }
+        }
+        return names;
     }
 
     /** Whether the node evaluates to a PromQL scalar (one value per step, no labelset to vector-match on). */
