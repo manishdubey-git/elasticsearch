@@ -17,7 +17,7 @@ $endif$
 import org.elasticsearch.common.util.ObjectArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-$if(LongRange)$
+$if(Range)$
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.$Type$Block;
@@ -71,8 +71,8 @@ $endif$
         $Type$Block block = page.getBlock(channel);
 $if(BytesRef)$
         BytesRef scratch = new BytesRef();
-$elseif(LongRange)$
-        $Type$BlockBuilder.LongRange scratch = new $Type$BlockBuilder.LongRange();
+$elseif(Range)$
+        $Type$BlockBuilder.$Type$ scratch = new $Type$BlockBuilder.$Type$();
 $endif$
         for (int i = 0; i < positions.getPositionCount(); i++) {
             int valueCount = block.getValueCount(i);
@@ -94,9 +94,9 @@ $if(BytesRef)$
                 bytes.append(scratch);
                 newCell[dstIndex + v] = bytesOrd + v;
             }
-$elseif(LongRange)$
+$elseif(Range)$
             for (int v = 0; v < valueCount; v++) {
-                scratch = block.getLongRange(firstValueIndex + v, scratch);
+                scratch = block.get$Type$(firstValueIndex + v, scratch);
                 newCell[dstIndex + v * 2] = scratch.from();
                 newCell[dstIndex + v * 2 + 1] = scratch.to();
             }
@@ -110,9 +110,9 @@ $endif$
 
     private $if(BytesRef)$int$else$$type$$endif$[] extendCell($if(BytesRef)$int$else$$type$$endif$[] oldCell, int newValueCount) {
         if (oldCell == null) {
-            return new $if(BytesRef)$int$else$$type$$endif$[$if(LongRange)$newValueCount * 2$else$newValueCount$endif$];
+            return new $if(BytesRef)$int$else$$type$$endif$[$if(Range)$newValueCount * 2$else$newValueCount$endif$];
         } else {
-            return Arrays.copyOf(oldCell, oldCell.length + $if(LongRange)$newValueCount * 2$else$newValueCount$endif$);
+            return Arrays.copyOf(oldCell, oldCell.length + $if(Range)$newValueCount * 2$else$newValueCount$endif$);
         }
     }
 
@@ -132,14 +132,14 @@ $endif$
     private void appendGroupToBlockBuilder($Type$Block.Builder builder, $if(BytesRef)$int$else$$type$$endif$[] group) {
         if (group == null) {
             builder.appendNull();
-$if(LongRange)$
+$if(Range)$
         } else if (group.length == 2) {
-            builder.appendLongRange(group[0], group[1]);
+            builder.append$Type$(group[0], group[1]);
         } else {
             builder.beginPositionEntry();
             // TODO: sort and dedup and set MvOrdering
             for (int v = 0; v < group.length / 2; v++) {
-                builder.appendLongRange(group[v * 2], group[v * 2 + 1]);
+                builder.append$Type$(group[v * 2], group[v * 2 + 1]);
             }
             builder.endPositionEntry();
         }
