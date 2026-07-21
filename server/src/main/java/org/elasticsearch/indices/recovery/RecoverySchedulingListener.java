@@ -45,4 +45,12 @@ public interface RecoverySchedulingListener {
 
     /// Called when a running recovery finishes (success, failure or aborted).
     default void onRecoveryCompleted(RecoverySource.Type type, RecoveryRole role) {}
+
+    /// Called when this node starts holding new recoveries back because of the node-wide recovery gates. `gateName` identifies the
+    /// gate responsible (for metric/log attribution). Paired with [#onRecoveriesUnblocked].
+    default void onRecoveriesBlocked(String gateName) {}
+
+    /// Called when this node stops holding recoveries back, reporting which gate had been blocking (`gateName`) and how long the
+    /// block lasted in milliseconds.
+    default void onRecoveriesUnblocked(String gateName, long blockedTimeMillis) {}
 }

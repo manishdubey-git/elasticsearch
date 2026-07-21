@@ -44,6 +44,9 @@ public class RecoveryMetricsCollector implements IndexEventListener, RecoverySch
 
     public static final String RECOVERY_DIRECT_CANCELLATIONS_METRIC = "es.recovery.shard.directcancellations.total";
 
+    public static final String RECOVERY_GATE_BLOCKED_METRIC = "es.recovery.gate.blocked.total";
+    public static final String RECOVERY_GATE_BLOCKED_TIME_METRIC = "es.recovery.gate.blocked.time.total";
+
     public static final RecoveryMetricsCollector NOOP = new RecoveryMetricsCollector(TelemetryProvider.NOOP);
 
     private final LongCounter shardRecoveryTotalMetric;
@@ -59,6 +62,11 @@ public class RecoveryMetricsCollector implements IndexEventListener, RecoverySch
     private final LongUpDownCounter queuedStoreRecoveriesMetric;
 
     private final LongCounter shardRecoveryDirectCancellationsMetric;
+
+    /// Counts how many times a gate started holding recoveries back, tagged by which gate. Paired with [#gateBlockedTimeMetric].
+    private final LongCounter gateBlockedMetric;
+    /// Cumulative time recoveries were held back by a gate, tagged by which gate.
+    private final LongCounter gateBlockedTimeMetric;
 
     public RecoveryMetricsCollector(TelemetryProvider telemetryProvider) {
         final MeterRegistry meterRegistry = telemetryProvider.getMeterRegistry();
@@ -116,6 +124,16 @@ public class RecoveryMetricsCollector implements IndexEventListener, RecoverySch
             RECOVERY_DIRECT_CANCELLATIONS_METRIC,
             "Number of shard recoveries that have been directly cancelled by the master, while queued or started",
             "unit"
+        );
+        gateBlockedMetric = meterRegistry.registerLongCounter(
+            RECOVERY_GATE_BLOCKED_METRIC,
+            "Number of times this node started holding new recoveries back due to a recovery gate",
+            "unit"
+        );
+        gateBlockedTimeMetric = meterRegistry.registerLongCounter(
+            RECOVERY_GATE_BLOCKED_TIME_METRIC,
+            "Cumulative time this node has held recoveries back due to a recovery gate",
+            "milliseconds"
         );
     }
 
@@ -192,6 +210,16 @@ public class RecoveryMetricsCollector implements IndexEventListener, RecoverySch
         updateActiveRecovery(type, role, -1);
     }
 
+    @Override
+    public void onRecoveriesBlocked(String gateName) {
+        gateBlockedMetric.incrementBy(1, gateMetricLabels(gateName));
+    }
+
+    @Override
+    public void onRecoveriesUnblocked(String gateName, long blockedTimeMillis) {
+        gateBlockedTimeMetric.incrementBy(blockedTimeMillis, gateMetricLabels(gateName));
+    }
+
     private void updateQueuedRecovery(RecoverySource.Type type, RecoveryRole role, int delta) {
         switch (type) {
             case EMPTY_STORE, EXISTING_STORE, SNAPSHOT, LOCAL_SHARDS, RESHARD_SPLIT -> queuedStoreRecoveriesMetric.add(
@@ -228,6 +256,10 @@ public class RecoveryMetricsCollector implements IndexEventListener, RecoverySch
 
     private static Map<String, Object> directCancellationMetricLabels(RecoverySource.Type type, RecoverySchedulingState state) {
         return Map.of("es_recovery_type", type.name(), "es_recovery_scheduling_state", state.name());
+    }
+
+    private static Map<String, Object> gateMetricLabels(String gateName) {
+        return Map.of("es_recovery_gate", gateName);
     }
 
     private enum RecoverySchedulingState {
