@@ -19,6 +19,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
@@ -41,6 +42,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.containsString;
 
 public class DataNodeRequestSerializationTests extends AbstractWireSerializingTestCase<DataNodeRequest> {
     @Override
@@ -102,9 +104,38 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         return request;
     }
 
+    public void testRetainSearchContextsRoundTrips() throws IOException {
+        DataNodeRequest request = createTestInstance();
+        request = new DataNodeRequest(
+            request.sessionId(),
+            request.configuration(),
+            request.clusterAlias(),
+            request.shards(),
+            request.aliasFilters(),
+            request.plan(),
+            request.indices(),
+            request.indicesOptions(),
+            request.runNodeLevelReduction(),
+            request.reductionLateMaterialization(),
+            true
+        );
+        request.setParentTask(randomAlphaOfLength(10), randomNonNegativeLong());
+
+        DataNodeRequest copy = copyInstance(request, TransportVersion.current());
+
+        assertTrue(copy.retainSearchContexts());
+        assertThat(copy.getDescription(), containsString("retainSearchContexts=true"));
+
+        DataNodeRequest downgraded = copyInstance(
+            request,
+            TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_REMOTE_FETCH_RETAINED_CONTEXTS)
+        );
+        assertFalse(downgraded.retainSearchContexts());
+    }
+
     @Override
     protected DataNodeRequest mutateInstance(DataNodeRequest in) throws IOException {
-        return switch (between(0, 9)) {
+        return switch (between(0, 10)) {
             case 0 -> {
                 var request = new DataNodeRequest(
                     randomAlphaOfLength(20),
@@ -306,6 +337,23 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
                     in.indicesOptions(),
                     in.runNodeLevelReduction() == false,
                     in.reductionLateMaterialization() == false,
+                    in.retainSearchContexts()
+                );
+                request.setParentTask(request.getParentTask());
+                yield request;
+            }
+            case 10 -> {
+                var request = new DataNodeRequest(
+                    in.sessionId(),
+                    in.configuration(),
+                    in.clusterAlias(),
+                    in.shards(),
+                    in.aliasFilters(),
+                    in.plan(),
+                    in.indices(),
+                    in.indicesOptions(),
+                    in.runNodeLevelReduction(),
+                    in.reductionLateMaterialization(),
                     in.retainSearchContexts() == false
                 );
                 request.setParentTask(request.getParentTask());
