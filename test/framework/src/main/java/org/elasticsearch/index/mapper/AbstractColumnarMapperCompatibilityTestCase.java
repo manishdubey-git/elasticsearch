@@ -26,7 +26,11 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfEncoder;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -131,6 +135,28 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         for (MetadataFieldMapper m : supportedMappers) {
             m.preColumnarParse(ctx);
         }
+
+        try (EscfBatch escfBatch = EscfEncoder.encode(Arrays.asList(sourceBytesArray), XContentType.JSON)) {
+            final SourceSchema schema = escfBatch.schema();
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            for (int c = 0; c < schema.leafCount(); c++) {
+                final String path = schema.getFullPath(c);
+                final Mapper mapper = mappingLookup.getMapper(path);
+                if (mapper instanceof FieldMapper fm) {
+                    if (fm.supportsColumnarParse(indexSettings) == false) {
+                        throw new AssertionError(
+                            "field ["
+                                + path
+                                + "] has mapper ["
+                                + fm.typeName()
+                                + "] that does not support columnar parse; "
+                                + "test data must only include fields whose mappers support columnar"
+                        );
+                    }
+                    fm.mapColumnBatch(ctx, escfBatch.column(c));
+                }
+            }
+        }
         for (MetadataFieldMapper m : supportedMappers) {
             m.postColumnarParse(ctx);
         }
@@ -181,6 +207,32 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 descsPerDoc.get(i),
                 "Batch [" + scenario.name() + "] doc[" + i + "] id=[" + docs.get(i).id() + "]: x-content vs column-batch field sets differ"
             );
+        }
+    }
+
+    protected void assertColumnsMatchRowFields(List<List<IndexableField>> expectedPerDoc, MappedColumns columnar, String message) {
+        final int docCount = expectedPerDoc.size();
+        final List<List<FieldDescriptor>> expected = new ArrayList<>(docCount);
+        for (List<IndexableField> fields : expectedPerDoc) {
+            expected.add(toDescriptors(fields));
+        }
+
+        // Row-cursor view.
+        final List<List<FieldDescriptor>> actual = new ArrayList<>(docCount);
+        final MappedColumns.RowCursor rowCursor = columnar.rowCursor();
+        for (int i = 0; i < docCount; i++) {
+            rowCursor.advance();
+            actual.add(toDescriptors(rowCursor.fields()));
+        }
+        for (int i = 0; i < docCount; i++) {
+            assertFieldSetsEqual(expected.get(i), actual.get(i), message + ": row-cursor doc[" + i + "]");
+            actual.get(i).clear();
+        }
+
+        // Column-batch view (reuses the freshly cleared per-doc lists).
+        populateColumnBatchDescriptors(columnar, actual);
+        for (int i = 0; i < docCount; i++) {
+            assertFieldSetsEqual(expected.get(i), actual.get(i), message + ": column-batch doc[" + i + "]");
         }
     }
 
