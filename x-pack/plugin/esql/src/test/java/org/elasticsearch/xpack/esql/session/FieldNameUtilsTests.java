@@ -105,6 +105,11 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertFieldNames("FROM employees | fork (eval x = 1 | keep x) (eval y = 2 | keep y) (eval z = 3 | keep z)", Set.of("_index"));
     }
 
+    public void testFillNullExplicitFieldThenStats() {
+        assumeTrue("FILLNULL required", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        assertFieldNames("from employees | fillnull with 0 salary | stats c = count(*)", Set.of("_index", "salary", "salary.*"));
+    }
+
     public void testSort1() {
         assertFieldNames(
             "from employees | sort still_hired, emp_no | keep emp_no, still_hired | limit 3",

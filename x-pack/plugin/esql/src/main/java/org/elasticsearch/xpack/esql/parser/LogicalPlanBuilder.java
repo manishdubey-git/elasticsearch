@@ -65,6 +65,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Explain;
+import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
@@ -471,6 +472,27 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     public PlanFactory visitDedupCommand(EsqlBaseParser.DedupCommandContext ctx) {
         Source source = source(ctx);
         return input -> new Dedup(source, input);
+    }
+
+    @Override
+    public PlanFactory visitFillnullCommand(EsqlBaseParser.FillnullCommandContext ctx) {
+        var source = source(ctx);
+        EsqlBaseParser.FillnullValueContext valueCtx = ctx.fillnullValue();
+        final Expression fillValue;
+
+        if (valueCtx == null) {
+            fillValue = null;
+        } else if (valueCtx.NULL() != null) {
+            fillValue = new Literal(source(valueCtx), null, DataType.NULL);
+        } else {
+            fillValue = expression(valueCtx);
+        }
+        List<Attribute> targetFields = new ArrayList<>();
+        for (EsqlBaseParser.QualifiedNameContext nameCtx : ctx.qualifiedName()) {
+            UnresolvedAttribute attr = visitQualifiedName(nameCtx);
+            targetFields.add(attr);
+        }
+        return input -> new FillNull(source, input, fillValue, targetFields);
     }
 
     @Override

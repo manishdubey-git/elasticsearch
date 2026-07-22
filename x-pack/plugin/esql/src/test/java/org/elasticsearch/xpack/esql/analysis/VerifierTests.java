@@ -337,6 +337,31 @@ public class VerifierTests extends ESTestCase {
             )
         );
 
+        if (EsqlCapabilities.Cap.FILLNULL.isEnabled()) {
+            analyzer.error(
+                "from test* | fillnull unsupported",
+                equalTo("1:23: Cannot use field [unsupported] with unsupported type [flattened]")
+            );
+            analyzer.error(
+                "from test* | fillnull multi_typed",
+                equalTo(
+                    "1:23: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1, test2, test3] and [2] other indices, [keyword] in [test6]"
+                )
+            );
+            analyzer.error(
+                "from test* | fillnull with 0 unsupported",
+                equalTo("1:30: Cannot use field [unsupported] with unsupported type [flattened]")
+            );
+            analyzer.error(
+                "from test* | fillnull with 0 multi_typed",
+                equalTo(
+                    "1:30: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1, test2, test3] and [2] other indices, [keyword] in [test6]"
+                )
+            );
+        }
+
         // Verify that UnsupportedAttribute can pass through KEEP (Project) unchanged without error.
         // This is valid because the field is just being projected, not used in operations.
         analyzer.query("from test* | keep unsupported");
@@ -3471,6 +3496,125 @@ public class VerifierTests extends ESTestCase {
 
     private void checkFullTextFunctionAcceptsNullField(String functionInvocation) throws Exception {
         fullText().query("from test | where " + functionInvocation);
+    }
+
+    public void testFillNullIncompatibleType() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL WITH 0 first_name",
+            containsString("[FILLNULL] fill value type [integer] is incompatible with field [first_name] type [keyword]")
+        );
+    }
+
+    public void testFillNullIncompatibleTypeReportedPerField() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL WITH 0 emp_no, first_name, gender",
+            allOf(
+                containsString("[FILLNULL] fill value type [integer] is incompatible with field [first_name] type [keyword]"),
+                containsString("[FILLNULL] fill value type [integer] is incompatible with field [gender] type [keyword]")
+            )
+        );
+    }
+
+    public void testFillNullTargetedOutOfRangeValueRejected() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL WITH 9999999999999 emp_no",
+            containsString("[FILLNULL] fill value [9999999999999] does not fit field [emp_no] of type [integer]")
+        );
+    }
+
+    public void testFillNullTargetedMultiFieldValueFitsOneNotAnotherRejected() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL WITH 9999999999999 avg_worked_seconds, emp_no",
+            containsString("[FILLNULL] fill value [9999999999999] does not fit field [emp_no] of type [integer]")
+        );
+    }
+
+    public void testFillNullAllFieldsModeSkipsIncompatibleSilently() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL WITH 0");
+    }
+
+    public void testFillNullAllFieldsModeSkipsOutOfRangeValueSilently() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL WITH 9999999999999");
+    }
+
+    public void testFillNullDuplicateField() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+
+        defaultAnalyzer().error("FROM test | FILLNULL emp_no, emp_no", containsString("[FILLNULL] duplicate field [emp_no]"));
+    }
+
+    public void testFillNullDuplicateFieldReportedPerField() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL emp_no, salary, emp_no, salary",
+            allOf(containsString("[FILLNULL] duplicate field [emp_no]"), containsString("[FILLNULL] duplicate field [salary]"))
+        );
+    }
+
+    public void testFillNullOnNullTypedColumnPassesVerification() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null, b = 1 | FILLNULL WITH \"x\" a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToDatePasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW d = null | EVAL d = d::datetime | FILLNULL WITH \"2025-04-11T00:00:00.000Z\" d");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToIpPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::ip | FILLNULL WITH \"1.2.3.4\" a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToVersionPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::version | FILLNULL WITH \"1.2.3\" a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToBooleanPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::boolean | FILLNULL WITH \"true\" a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToDateNanosPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW d = null | EVAL d = d::date_nanos | FILLNULL WITH \"2025-04-11T00:00:00.000Z\" d");
+    }
+
+    public void testFillNullWithUnparsableStringIpRejected() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "ROW a = null | EVAL a = a::ip | FILLNULL WITH \"not-an-ip\" a",
+            containsString("[FILLNULL] fill value [not-an-ip] does not fit field [a] of type [ip]")
+        );
+    }
+
+    public void testFillNullWithUnparsableStringDateRejected() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "ROW d = null | EVAL d = d::datetime | FILLNULL WITH \"not-a-date\" d",
+            containsString("[FILLNULL] fill value [not-a-date] does not fit field [d] of type [datetime]")
+        );
+    }
+
+    public void testFillNullWithStringIntoNonCastableTypeRejected() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "ROW i = 1 | FILLNULL WITH \"x\" i",
+            containsString("[FILLNULL] fill value type [keyword] is incompatible with field [i] type [integer]")
+        );
+    }
+
+    public void testFillNullThenFullTextOnFilledFieldIsRuntimeSearch() throws Exception {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | FILLNULL WITH \"\" title | where match(title, \"data\")");
+        fullText().query("from test | FILLNULL WITH \"\" title | where title : \"data\"");
     }
 
     public void testFullTextFunctionsInStats() {
