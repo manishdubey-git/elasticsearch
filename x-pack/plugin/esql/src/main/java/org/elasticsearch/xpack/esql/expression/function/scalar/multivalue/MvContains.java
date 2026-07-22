@@ -18,11 +18,11 @@ import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.function.scalar.BinaryScalarFunction;
@@ -196,17 +196,26 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
 
     @Override
     public Object fold(FoldContext ctx) {
+        if (Expressions.isGuaranteedNull(right())) {
+            return true;
+        }
+
         return EvaluatorMapper.super.fold(source(), ctx);
+    }
+
+    @Override
+    public boolean foldable() {
+        if (Expressions.isGuaranteedNull(right())) {
+            return true;
+        }
+
+        return super.foldable();
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
         var supersetType = PlannerUtils.toElementType(left().dataType());
         var subsetType = PlannerUtils.toElementType(right().dataType());
-
-        if (subsetType == ElementType.NULL) {
-            return ConstantEvaluators.CONSTANT_TRUE_FACTORY;
-        }
 
         if (supersetType != ElementType.NULL && supersetType != subsetType) {
             throw new EsqlIllegalArgumentException(
@@ -320,7 +329,6 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
     @Override
     public Translatable translatable(LucenePushdownPredicates pushdownPredicates) {
         // TODO: Add Lucene pushdown for spatial types too
-        // TODO: When the right argument is NULL, we always return true. We should fold early in this case.
         DataType dataType = right().dataType();
         if (dataType.isNumeric() == false
             && DataType.isString(dataType) == false
