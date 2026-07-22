@@ -80,6 +80,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalStatsRequirementExtracto
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.dsltranslate.RequestFilterRewriter;
 import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -152,6 +153,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toSet;
@@ -215,6 +217,7 @@ public class EsqlSession {
     private final BlockFactory blockFactory;
     private final PlannerSettings plannerSettings;
     private final CrossProjectModeDecider crossProjectModeDecider;
+    private final BooleanSupplier requestFilterOnDatasetEnabled;
     private final String clusterName;
     private final String clusterUuid;
     private final IpLocationService ipLocationService;
@@ -275,9 +278,11 @@ public class EsqlSession {
         IndicesExpressionGrouper indicesExpressionGrouper,
         ProjectMetadata projectMetadata,
         PlannerSettings plannerSettings,
-        TransportActionServices services
+        TransportActionServices services,
+        BooleanSupplier requestFilterOnDatasetEnabled
     ) {
         this.sessionId = sessionId;
+        this.requestFilterOnDatasetEnabled = requestFilterOnDatasetEnabled;
         this.localClusterMinimumVersion = localClusterMinimumVersion;
         this.analyzerSettings = analyzerSettings;
         this.indexResolver = indexResolver;
@@ -457,7 +462,27 @@ public class EsqlSession {
                         EsqlPlugin.externalBlobStorePool()
                     );
 
-                    LogicalPlan plan = analyzedPlan.inner();
+                    TransportVersion minimumVersion = analyzedPlan.minimumVersion();
+
+                    // Apply the out-of-band request filter to external-source (dataset) leaves, translated
+                    // against each source's schema. Index leaves keep their existing filter path. Version-gated:
+                    // the translated predicate can contain mv_in_range, which older nodes cannot deserialize.
+                    // The rewrite is fail-closed: an unsupported construct throws IllegalArgumentException (a 400).
+                    // This callback runs outside the SubscribableListener chain below, so a synchronous throw here
+                    // would not be routed to the listener — catch it and fail the query explicitly.
+                    final LogicalPlan plan;
+                    try {
+                        plan = RequestFilterRewriter.rewrite(
+                            analyzedPlan.inner(),
+                            request.filter(),
+                            requestFilterOnDatasetEnabled.getAsBoolean(),
+                            finalConfiguration,
+                            minimumVersion
+                        );
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                        return;
+                    }
                     // Capture the analyzed plan for failure-path logging: schema-resolved,
                     // PROMQL→TS conversion done, but surrogate rewrites haven't fired yet.
                     planSnapshot = planSnapshot.withAnalyzed(plan);
@@ -466,7 +491,6 @@ public class EsqlSession {
                     if (plan.anyMatch(ExternalRelation.class::isInstance)) {
                         planTelemetry.externalSource(true);
                     }
-                    TransportVersion minimumVersion = analyzedPlan.minimumVersion();
 
                     var logicalPlanPreOptimizer = new LogicalPlanPreOptimizer(
                         new LogicalPreOptimizerContext(foldContext, inferenceService, minimumVersion)
