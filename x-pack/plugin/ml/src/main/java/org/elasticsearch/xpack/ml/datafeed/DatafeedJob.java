@@ -63,6 +63,9 @@ class DatafeedJob {
     private final AnomalyDetectionAuditor auditor;
     private final AnnotationPersister annotationPersister;
     private final String jobId;
+    private final String datafeedId;
+    @Nullable
+    private final String cloudCredentialId;
     private final DataDescription dataDescription;
     private final long frequencyMs;
     private final long queryDelayMs;
@@ -85,9 +88,13 @@ class DatafeedJob {
     private volatile boolean haveEverSeenData;
     private volatile long consecutiveDelayedDataBuckets;
     private volatile SearchInterval searchInterval;
+    private volatile DataExtractorUtils.CloudCredentialFailureKind lastReportedCloudCredentialFailure =
+        DataExtractorUtils.CloudCredentialFailureKind.NONE;
 
     DatafeedJob(
         String jobId,
+        String datafeedId,
+        @Nullable String cloudCredentialId,
         DataDescription dataDescription,
         long frequencyMs,
         long queryDelayMs,
@@ -106,6 +113,8 @@ class DatafeedJob {
         CrossClusterSearchStats crossClusterSearchStats
     ) {
         this.jobId = jobId;
+        this.datafeedId = datafeedId;
+        this.cloudCredentialId = cloudCredentialId;
         this.dataDescription = Objects.requireNonNull(dataDescription);
         this.frequencyMs = frequencyMs;
         this.queryDelayMs = queryDelayMs;
@@ -391,7 +400,21 @@ class DatafeedJob {
                             result.linkedClusterStates()
                         );
                     }
+                    lastReportedCloudCredentialFailure = DataExtractorUtils.CloudCredentialFailureKind.NONE;
                 } catch (Exception e) {
+                    DataExtractorUtils.CloudCredentialFailureKind credentialFailureKind = DataExtractorUtils
+                        .classifyCloudCredentialSearchFailure(e, cloudCredentialId);
+                    if (credentialFailureKind != DataExtractorUtils.CloudCredentialFailureKind.NONE
+                        && credentialFailureKind != lastReportedCloudCredentialFailure) {
+                        DataExtractorUtils.reportCloudCredentialSearchFailure(
+                            credentialFailureKind,
+                            jobId,
+                            datafeedId,
+                            cloudCredentialId,
+                            auditor
+                        );
+                        lastReportedCloudCredentialFailure = credentialFailureKind;
+                    }
                     LOGGER.warn(() -> "[" + jobId + "] error while extracting data", e);
                     // When extraction problems are encountered, we do not want to advance time.
                     // Instead, it is preferable to retry the given interval next time an extraction
