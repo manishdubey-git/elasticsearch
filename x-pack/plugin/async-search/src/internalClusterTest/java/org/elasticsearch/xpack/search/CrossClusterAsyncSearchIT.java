@@ -1856,12 +1856,26 @@ public class CrossClusterAsyncSearchIT extends AbstractMultiClustersTestCase {
                 assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(1));
                 assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(numClusters - 1));
             } else {
+                assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
                 assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(numClusters));
             }
         } else {
-            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.PARTIAL), equalTo(numClusters));
-            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
-            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(0));
+            // It is possible for all shards on the remote cluster to fail if the search is cancelled before any shards report success, so
+            // account for that here
+            if (clusters.getCluster(REMOTE_CLUSTER).getSuccessfulShards().equals(0)) {
+                assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.PARTIAL), equalTo(numClusters - 1));
+                if (remoteSkipUnavailable) {
+                    assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(1));
+                    assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(0));
+                } else {
+                    assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
+                    assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(1));
+                }
+            } else {
+                assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.PARTIAL), equalTo(numClusters));
+                assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
+                assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(0));
+            }
         }
 
         if (localIncluded == false) {
@@ -1907,8 +1921,18 @@ public class CrossClusterAsyncSearchIT extends AbstractMultiClustersTestCase {
             }
             assertThat(remoteClusterSearchInfo.getTook(), nullValue());
         } else {
-            assertThat(remoteClusterSearchInfo.getStatus(), equalTo(SearchResponse.Cluster.Status.PARTIAL));
-            assertThat(remoteClusterSearchInfo.getTook().millis(), greaterThan(0L));
+            // It is possible for all shards on the remote cluster to fail if the search is cancelled before any shards report success
+            if (remoteClusterSearchInfo.getSuccessfulShards().equals(0)) {
+                if (remoteSkipUnavailable) {
+                    assertThat(remoteClusterSearchInfo.getStatus(), equalTo(SearchResponse.Cluster.Status.SKIPPED));
+                } else {
+                    assertThat(remoteClusterSearchInfo.getStatus(), equalTo(SearchResponse.Cluster.Status.FAILED));
+                }
+                assertThat(remoteClusterSearchInfo.getTook(), nullValue());
+            } else {
+                assertThat(remoteClusterSearchInfo.getStatus(), equalTo(SearchResponse.Cluster.Status.PARTIAL));
+                assertThat(remoteClusterSearchInfo.getTook().millis(), greaterThan(0L));
+            }
         }
 
         assertThat(remoteClusterSearchInfo.getTotalShards(), equalTo(remoteNumShards));
