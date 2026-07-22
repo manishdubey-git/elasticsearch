@@ -12,6 +12,7 @@ import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
+import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
@@ -77,16 +78,87 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
      */
     private final AtomicLong submittedObsoleteRegionsEvictionTasks = new AtomicLong();
 
+    private final boolean timestampBackfillEnabled;
+
     public SearchDirectory(
         StatelessSharedBlobCacheService cacheService,
         CacheBlobReaderService cacheBlobReaderService,
         MutableObjectStoreUploadTracker objectStoreUploadTracker,
         ShardId shardId
     ) {
+        this(cacheService, cacheBlobReaderService, objectStoreUploadTracker, shardId, false);
+    }
+
+    public SearchDirectory(
+        StatelessSharedBlobCacheService cacheService,
+        CacheBlobReaderService cacheBlobReaderService,
+        MutableObjectStoreUploadTracker objectStoreUploadTracker,
+        ShardId shardId,
+        boolean timeBasedCaching
+    ) {
         super(cacheService, shardId);
         this.cacheBlobReaderService = cacheBlobReaderService;
         this.objectStoreUploadTracker = objectStoreUploadTracker;
         this.generationalFilesTermAndGens = new HashMap<>();
+        this.timestampBackfillEnabled = timeBasedCaching && cacheService.isCacheBoostPreferenceEnabled();
+    }
+
+    /**
+     * Whether BCC metadata reads should stamp {@link SharedBlobCacheService#BACKFILL_IN_PROGRESS_TIMESTAMP} and be backfilled after
+     * parsing.
+     */
+    public boolean timestampBackfillEnabled() {
+        return timestampBackfillEnabled;
+    }
+
+    /**
+     * Backfills the timestamps of every present sentinel region on this shard, using a single cache scan.
+     *
+     * @param timestampByBlob timestamps for blobs read during this backfill pass, keyed by blob file
+     *                        values are floored to {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP};
+     * @param clearOrphans    when {@code true}, unmatched {@link SharedBlobCacheService#BACKFILL_IN_PROGRESS_TIMESTAMP} regions are
+     *                        stamped with {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP};
+     */
+    public void backfillMetadataReadTimestamps(Map<BlobFile, Long> timestampByBlob, boolean clearOrphans) {
+        if (timestampBackfillEnabled() == false) {
+            return;
+        }
+        if (clearOrphans == false && timestampByBlob.isEmpty()) {
+            return;
+        }
+        var byCacheKey = new HashMap<FileCacheKey, Long>(timestampByBlob.size());
+        for (var entry : timestampByBlob.entrySet()) {
+            // If we don't know the timestamp, then we say region is not as important.
+            // TODO: always come up with timestamp at the caller level, e.g., by getting the next/best available timestamp from
+            // neighboring BCCs.
+            byCacheKey.put(
+                new FileCacheKey(shardId, entry.getKey().primaryTerm(), entry.getKey().blobName()),
+                // Note: that this fallback value is not backfilled later on.
+                Math.max(entry.getValue(), SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP)
+            );
+        }
+        cacheService.backfillRegionTimestamps(shardId, key -> {
+            assert key.shardId().equals(shardId) : key.shardId() + " != " + shardId;
+            Long timestampMillis = byCacheKey.get(key);
+            if (timestampMillis != null) {
+                return timestampMillis;
+            }
+            return clearOrphans ? SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP : null;
+        });
+    }
+
+    /**
+     * Backfills the timestamps of every present sentinel region for each blob in {@code timestampByBlob}, using a single cache scan.
+     */
+    public void backfillMetadataReadTimestamps(Map<BlobFile, Long> timestampByBlob) {
+        backfillMetadataReadTimestamps(timestampByBlob, false);
+    }
+
+    /**
+     * Backfills the timestamps of every present sentinel region of a single blob.
+     */
+    public void backfillMetadataReadTimestamp(BlobFile bccBlobFile, long timestampMillis) {
+        backfillMetadataReadTimestamps(Map.of(bccBlobFile, timestampMillis));
     }
 
     public void updateLatestUploadedBcc(PrimaryTermAndGeneration latestUploadedBccTermAndGen) {
@@ -453,10 +525,18 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
 
     @Override
     public BlobStoreCacheDirectory createNewBlobStoreCacheDirectoryForWarming() {
-        return createNewInstance(blobContainer.get());
+        return createNewInstance(blobContainer.get(), false);
     }
 
-    private BlobStoreCacheDirectory createNewInstance(@Nullable LongFunction<BlobContainer> blobContainerFunction) {
+    @Override
+    public BlobStoreCacheDirectory createNewBlobStoreCacheDirectoryForMetadataRead() {
+        return createNewInstance(blobContainer.get(), true);
+    }
+
+    private BlobStoreCacheDirectory createNewInstance(
+        @Nullable LongFunction<BlobContainer> blobContainerFunction,
+        boolean forMetadataRead
+    ) {
         return new BlobStoreCacheDirectory(
             cacheService,
             shardId,
@@ -464,6 +544,13 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             totalBytesWarmedFromObjectStore,
             blobContainerFunction
         ) {
+            @Override
+            protected long unknownRegionTimestampMillis() {
+                return forMetadataRead && SearchDirectory.this.timestampBackfillEnabled()
+                    ? SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP
+                    : SharedBlobCacheService.UNKNOWN_TIMESTAMP;
+            }
+
             @Override
             protected CacheBlobReader getCacheBlobReader(String fileName, BlobFile blobFile) {
                 return SearchDirectory.this.getCacheBlobReader(
@@ -481,7 +568,12 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
 
             @Override
             public BlobStoreCacheDirectory createNewBlobStoreCacheDirectoryForWarming() {
-                return SearchDirectory.this.createNewInstance(this::getBlobContainer);
+                return SearchDirectory.this.createNewInstance(this::getBlobContainer, false);
+            }
+
+            @Override
+            public BlobStoreCacheDirectory createNewBlobStoreCacheDirectoryForMetadataRead() {
+                return SearchDirectory.this.createNewInstance(this::getBlobContainer, true);
             }
         };
     }

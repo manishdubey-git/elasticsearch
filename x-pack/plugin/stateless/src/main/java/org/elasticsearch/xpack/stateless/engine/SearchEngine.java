@@ -59,6 +59,7 @@ import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.BlobFile;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -581,7 +582,7 @@ public class SearchEngine extends Engine {
                     var newCommitFiles = new HashMap<>(latestCommit.commitFiles());
                     newCommitFiles.keySet().removeAll(searchDirectory.getKnownFileNames());
                     Map<String, BlobFileRanges> newBlobFileRanges = ConcurrentCollections.newConcurrentMap();
-                    // TODO: pass timestamps to cache regions read in this call
+                    final Map<BlobFile, Long> backfillTimestampsByBlob = ConcurrentCollections.newConcurrentMap();
                     ObjectStoreService.readReferencedCompoundCommitsUsingCache(
                         newCommitFiles,
                         null,
@@ -597,8 +598,16 @@ public class SearchEngine extends Engine {
                                     referencedCompoundCommit.referencedInternalFiles()
                                 )
                             );
+                            var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlobFile();
+                            long ccTimestamp = BlobFileRanges.midpointMillisOrUnknownForCache(
+                                referencedCompoundCommit.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
+                            );
+                            backfillTimestampsByBlob.merge(bccBlobFile, ccTimestamp, BlobFileRanges::mostRecentKnownTimestamp);
                         },
-                        listenableFuture.map(aVoid -> newBlobFileRanges)
+                        listenableFuture.map(aVoid -> {
+                            searchDirectory.backfillMetadataReadTimestamps(backfillTimestampsByBlob);
+                            return newBlobFileRanges;
+                        })
                     );
                 } else {
                     listenableFuture.onResponse(Map.of());

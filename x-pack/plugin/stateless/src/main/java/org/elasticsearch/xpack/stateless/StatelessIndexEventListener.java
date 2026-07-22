@@ -13,6 +13,7 @@ import org.apache.lucene.store.IOContext;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
+import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.RecoverySource;
@@ -23,6 +24,7 @@ import org.elasticsearch.common.blobstore.BlobPath;
 import org.elasticsearch.common.blobstore.BlobStore;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
@@ -423,6 +425,9 @@ class StatelessIndexEventListener implements IndexEventListener {
             searchDirectory,
             indexShard.getOperationPrimaryTerm()
         );
+        if (batchedCompoundCommit != null) {
+            backfillLatestBccMetadataReadTimestamps(searchDirectory, batchedCompoundCommit);
+        }
         assert batchedCompoundCommit == null || batchedCompoundCommit.shardId().equals(indexShard.shardId())
             : batchedCompoundCommit.shardId() + " != " + indexShard.shardId();
 
@@ -472,7 +477,6 @@ class StatelessIndexEventListener implements IndexEventListener {
                     if (useInternalFilesReplicatedContentForSearchShards) {
                         Map<String, BlobFileRanges> blobFileRanges = ConcurrentCollections.newConcurrentMap();
                         Map<BlobFile, WarmTarget> targetsToWarm = ConcurrentCollections.newConcurrentMap();
-                        // TODO: pass timestamps to cache regions read in this call
                         ObjectStoreService.readReferencedCompoundCommitsUsingCache(
                             compoundCommit.commitFiles(),
                             batchedCompoundCommit,
@@ -499,7 +503,14 @@ class StatelessIndexEventListener implements IndexEventListener {
                                 );
                                 targetsToWarm.merge(bccBlobFile, new WarmTarget(offset, ccTimestamp), WarmTarget::merge);
                             },
-                            l2.map(aVoid -> new SearchRecoveryWarmingInputs(blobFileRanges, targetsToWarm))
+                            l2.map(aVoid -> {
+                                var timestampByBlob = Maps.<BlobFile, Long>newHashMapWithExpectedSize(targetsToWarm.size());
+                                for (var entry : targetsToWarm.entrySet()) {
+                                    timestampByBlob.put(entry.getKey(), entry.getValue().timestampMillis());
+                                }
+                                searchDirectory.backfillMetadataReadTimestamps(timestampByBlob, true);
+                                return new SearchRecoveryWarmingInputs(blobFileRanges, targetsToWarm);
+                            })
                         );
                     } else {
                         l2.onResponse(null);
@@ -535,6 +546,26 @@ class StatelessIndexEventListener implements IndexEventListener {
                 }));
             })
         );
+    }
+
+    private static void backfillLatestBccMetadataReadTimestamps(
+        SearchDirectory searchDirectory,
+        BatchedCompoundCommit batchedCompoundCommit
+    ) {
+        if (searchDirectory.timestampBackfillEnabled() == false) {
+            return;
+        }
+        var termAndGen = batchedCompoundCommit.primaryTermAndGeneration();
+        var blobName = BatchedCompoundCommit.blobNameFromGeneration(termAndGen.generation());
+        // We are working with time-based index here, so we use minimal timestamp as a fallback and not an unknown timestamp.
+        long timestampMillis = SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP;
+        for (var compoundCommit : batchedCompoundCommit.compoundCommits()) {
+            timestampMillis = BlobFileRanges.mostRecentKnownTimestamp(
+                timestampMillis,
+                BlobFileRanges.midpointMillisOrUnknownForCache(compoundCommit.getTimestampFieldValueRange())
+            );
+        }
+        searchDirectory.backfillMetadataReadTimestamp(new BlobFile(blobName, termAndGen), timestampMillis);
     }
 
     private record SearchRecoveryWarmingInputs(Map<String, BlobFileRanges> blobFileRanges, Map<BlobFile, WarmTarget> targetsToWarm) {
