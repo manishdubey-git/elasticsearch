@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.aggregation;
 
-import org.apache.lucene.util.PriorityQueue;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -128,93 +127,181 @@ class AbstractRateGroupingFunction {
     }
 
     record FlushQueues(RawBuffer buffer, int minGroupId, int maxGroupId, int[] runningOffsets, int[] sliceOffsets) {
-        FlushQueue getFlushQueue(int groupId) {
+        void getFlushQueue(int groupId, FlushQueue queue) {
             if (groupId < minGroupId || groupId > maxGroupId) {
-                return null;
+                queue.initEmpty();
+                return;
             }
             int groupIndex = groupId - minGroupId;
-            int endIndex = runningOffsets[groupIndex];
-            int startIndex = groupIndex == 0 ? 0 : runningOffsets[groupIndex - 1];
-            int numSlices = endIndex - startIndex;
-            if (numSlices == 0) {
-                return null;
+            int endSliceIdx = runningOffsets[groupIndex];
+            int startSliceIdx = groupIndex == 0 ? 0 : runningOffsets[groupIndex - 1];
+            if (startSliceIdx >= endSliceIdx) {
+                queue.initEmpty();
+                return;
             }
-            FlushQueue queue = new FlushQueue(numSlices);
-            for (int i = startIndex; i < endIndex; i++) {
-                int start = sliceOffsets[i * 2];
-                int end = sliceOffsets[i * 2 + 1];
-                if (start < end) {
-                    queue.valueCount += (end - start);
-                    queue.add(new Slice(buffer.timestamps, start, end));
+            int writePos = startSliceIdx * 2;
+            for (int i = startSliceIdx; i < endSliceIdx; i++) {
+                int s = sliceOffsets[i * 2];
+                int e = sliceOffsets[i * 2 + 1];
+                if (s < e) {
+                    sliceOffsets[writePos] = s;
+                    sliceOffsets[writePos + 1] = e;
+                    writePos += 2;
                 }
             }
-            if (queue.valueCount == 0) {
-                return null;
+            if (writePos == startSliceIdx * 2) {
+                queue.initEmpty();
+                return;
             }
-            return queue;
+            queue.init(buffer, sliceOffsets, startSliceIdx * 2, writePos);
         }
     }
 
-    static final class Slice {
-        int start;
-        int end;
-        long nextTimestamp;
-        private long lastTimestamp = Long.MAX_VALUE;
-        final LongBuffer timestamps;
+    /**
+     * A MAX binary heap operating on slices of (value, timestamp) pairs, ordered by the next timestamp of each slice.
+     * The slices are represented as a flat {@code int[]} array, each slice corresponding to two consecutive entries:
+     * the slice start followed by the slice end. Operates directly on the shared slices array without allocating
+     * per-slice objects.
+     */
+    static final class FlushQueue {
 
-        Slice(LongBuffer timestamps, int start, int end) {
-            this.timestamps = timestamps;
-            this.start = start;
-            this.end = end;
-            this.nextTimestamp = timestamps.get(start);
+        RawBuffer valuesBuffer;
+        int[] slices;
+        int startIndex;
+        int endIndex;
+
+        public void initEmpty() {
+            this.startIndex = 0;
+            this.endIndex = 0;
         }
 
-        boolean exhausted() {
-            return start >= end;
-        }
-
-        int next() {
-            int currentIndex = start;
-            start++;
-            if (start < end) {
-                nextTimestamp = timestamps.get(start); // next timestamp
+        public void init(RawBuffer values, int[] slices, int startIndex, int endIndex) {
+            this.valuesBuffer = values;
+            this.slices = slices;
+            this.startIndex = startIndex;
+            this.endIndex = endIndex;
+            int numSlices = (endIndex - startIndex) / 2;
+            for (int i = 0; i < numSlices; i++) {
+                siftUp(i);
             }
-            return currentIndex;
         }
 
-        long lastTimestamp() {
-            if (lastTimestamp == Long.MAX_VALUE) {
-                lastTimestamp = timestamps.get(end - 1);
+        boolean containsSingleValue() {
+            return getNumSlices() == 1 && getSliceStart(0) + 1 == getSliceEnd(0);
+        }
+
+        public int getLatestSliceStart() {
+            if (startIndex >= endIndex) {
+                return -1;
             }
-            return lastTimestamp;
-        }
-    }
-
-    static final class FlushQueue extends PriorityQueue<Slice> {
-        int valueCount;
-
-        FlushQueue(int maxSize) {
-            super(maxSize);
+            return getSliceStart(0);
         }
 
         /**
-         * Returns the timestamp of the slice that would be next in line after the best slice.
+         * Consumes the maximum number of values from the latest slice.
+         * After this operation the slice is either empty (and removed)
+         * or is no longer the slice with the latest timestamp.
+         * @return the number of values starting at {@link #getLatestSliceStart()} that can be consumed
          */
-        long secondNextTimestamp() {
-            final Object[] heap = getHeapArray();
-            final int size = size();
-            if (size == 2) {
-                return ((Slice) heap[2]).nextTimestamp;
-            } else if (size >= 3) {
-                return Math.max(((Slice) heap[2]).nextTimestamp, ((Slice) heap[3]).nextTimestamp);
+        public int consumeLatestValues() {
+            assert startIndex < endIndex : "Queue is empty";
+            int latestSliceStart = getSliceStart(0);
+            int latestSliceEnd = getSliceEnd(0);
+            int latestSliceValueCount = latestSliceEnd - latestSliceStart;
+            int numSlices = getNumSlices();
+            if (numSlices == 1) {
+                endIndex -= 2;
+                return latestSliceValueCount;
+            }
+
+            long nextSliceLatestTimestamp = getNextTimestamp(1);
+            if (numSlices >= 3) {
+                nextSliceLatestTimestamp = Math.max(nextSliceLatestTimestamp, getNextTimestamp(2));
+            }
+
+            int numValuesToConsume;
+            // Fast path: the entire slice precedes the second-best (no overlap), consume it all
+            if (valuesBuffer.timestamps.get(latestSliceEnd - 1) >= nextSliceLatestTimestamp) {
+                numValuesToConsume = latestSliceValueCount;
             } else {
-                return Long.MIN_VALUE;
+                // consume as many values as possible from the latest slice, causing it to be not latest anymore
+                // if the slices are huge we could consider using binary search here instead of linear scanning
+                numValuesToConsume = 1;
+                while (numValuesToConsume < latestSliceValueCount
+                    && valuesBuffer.timestamps.get(latestSliceStart + numValuesToConsume) >= nextSliceLatestTimestamp) {
+                    numValuesToConsume++;
+                }
+            }
+
+            if (numValuesToConsume == latestSliceValueCount) {
+                slices[startIndex] = slices[endIndex - 2];
+                slices[startIndex + 1] = slices[endIndex - 1];
+                endIndex -= 2;
+            } else {
+                slices[startIndex] += numValuesToConsume;
+            }
+            siftDown(0);
+            return numValuesToConsume;
+        }
+
+        private void siftUp(int localSliceIndex) {
+            int currentIdx = localSliceIndex;
+            while (currentIdx > 0) {
+                int parentIndex = (currentIdx - 1) / 2;
+                if (getNextTimestamp(currentIdx) <= getNextTimestamp(parentIndex)) {
+                    break;
+                }
+                swapSlices(currentIdx, parentIndex);
+                currentIdx = parentIndex;
             }
         }
 
-        @Override
-        protected boolean lessThan(Slice a, Slice b) {
-            return a.nextTimestamp > b.nextTimestamp; // want the latest timestamp first
+        private void siftDown(int localSliceIndex) {
+            int currentIdx = localSliceIndex;
+            int numSlices = getNumSlices();
+            while (true) {
+                int leftChild = 2 * currentIdx + 1;
+                int rightChild = 2 * currentIdx + 2;
+                int largest = currentIdx;
+                if (leftChild < numSlices && getNextTimestamp(leftChild) > getNextTimestamp(largest)) {
+                    largest = leftChild;
+                }
+                if (rightChild < numSlices && getNextTimestamp(rightChild) > getNextTimestamp(largest)) {
+                    largest = rightChild;
+                }
+                if (largest == currentIdx) {
+                    break;
+                }
+                swapSlices(currentIdx, largest);
+                currentIdx = largest;
+            }
+        }
+
+        private int getNumSlices() {
+            return (endIndex - startIndex) / 2;
+        }
+
+        long getNextTimestamp(int localSliceIndex) {
+            return valuesBuffer.timestamps.get(getSliceStart(localSliceIndex));
+        }
+
+        private int getSliceStart(int localSliceIndex) {
+            return slices[startIndex + localSliceIndex * 2];
+        }
+
+        private int getSliceEnd(int localSliceIndex) {
+            return slices[startIndex + localSliceIndex * 2 + 1];
+        }
+
+        private void swapSlices(int localIndexA, int localIndexB) {
+            int offsetA = startIndex + localIndexA * 2;
+            int offsetB = startIndex + localIndexB * 2;
+            int startA = slices[offsetA];
+            int endA = slices[offsetA + 1];
+            slices[offsetA] = slices[offsetB];
+            slices[offsetA + 1] = slices[offsetB + 1];
+            slices[offsetB] = startA;
+            slices[offsetB + 1] = endA;
         }
     }
 
