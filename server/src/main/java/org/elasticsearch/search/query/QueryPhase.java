@@ -136,12 +136,15 @@ public class QueryPhase {
             LOGGER.trace("{}", new SearchContextSourcePrinter(searchContext));
         }
 
-        // Pre-process aggregations as late as possible. In the case of a DFS_Q_T_F
-        // request, preProcess is called on the DFS phase, this is why we pre-process them
-        // here to make sure it happens during the QUERY phase
+        final Runnable timeoutRunnable = getTimeoutCheck(searchContext);
+        if (rewriteUnderTimeout(searchContext, timeoutRunnable) == false) {
+            return;
+        }
+
+        // Pre-process aggregations as late as possible, i.e. during the QUERY phase, after the query has been rewritten.
         AggregationPhase.preProcess(searchContext);
 
-        addCollectorsAndSearch(searchContext, searchContext.getSearchExecutionContext().getTimeRangeFilterFromMillis());
+        addCollectorsAndSearch(searchContext, searchContext.getSearchExecutionContext().getTimeRangeFilterFromMillis(), timeoutRunnable);
 
         RescorePhase.execute(searchContext);
         SuggestPhase.execute(searchContext);
@@ -150,11 +153,42 @@ public class QueryPhase {
         }
     }
 
+    private static boolean rewriteUnderTimeout(SearchContext searchContext, Runnable timeoutRunnable) throws QueryPhaseExecutionException {
+        final ContextIndexSearcher searcher = searchContext.searcher();
+        if (timeoutRunnable != null) {
+            searcher.addQueryCancellation(timeoutRunnable);
+        }
+        try {
+            searchContext.rewrittenQuery();
+        } catch (RuntimeException e) {
+            throw new QueryPhaseExecutionException(searchContext.shardTarget(), "Failed to rewrite query", e);
+        } finally {
+            if (timeoutRunnable != null) {
+                searcher.removeQueryCancellation(timeoutRunnable);
+            }
+        }
+
+        if (searcher.timeExceeded()) {
+            try {
+                finalizeAsTimedOutResult(searchContext);
+            } catch (Exception e) {
+                throw new QueryPhaseExecutionException(searchContext.shardTarget(), "Failed to finalize timed-out rewrite result", e);
+            }
+            return false;
+        }
+        return true;
+    }
+
     /**
      * In a package-private method so that it can be tested without having to
      * wire everything (mapperService, etc.)
      */
     static void addCollectorsAndSearch(SearchContext searchContext, Long timeRangeFilterFromMillis) throws QueryPhaseExecutionException {
+        addCollectorsAndSearch(searchContext, timeRangeFilterFromMillis, getTimeoutCheck(searchContext));
+    }
+
+    private static void addCollectorsAndSearch(SearchContext searchContext, Long timeRangeFilterFromMillis, Runnable timeoutRunnable)
+        throws QueryPhaseExecutionException {
         final ContextIndexSearcher searcher = searchContext.searcher();
         final IndexReader reader = searcher.getIndexReader();
         QuerySearchResult queryResult = searchContext.queryResult();
@@ -164,7 +198,6 @@ public class QueryPhase {
             queryResult.from(searchContext.from());
             queryResult.size(searchContext.size());
 
-            final Runnable timeoutRunnable = getTimeoutCheck(searchContext);
             if (timeoutRunnable != null) {
                 searcher.addQueryCancellation(timeoutRunnable);
             }
