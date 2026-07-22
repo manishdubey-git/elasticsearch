@@ -7,15 +7,23 @@
 
 package org.elasticsearch.xpack.inference.services.elastic.sparseembeddings;
 
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ServiceSettings;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.xcontent.ObjectParser;
+import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParseException;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xpack.inference.common.parser.StatefulValue;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceService;
 import org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceRateLimitServiceSettings;
@@ -27,11 +35,14 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.elasticsearch.xpack.inference.common.parser.NumberParser.validatePositiveInteger;
+import static org.elasticsearch.xpack.inference.common.parser.NumberParser.validatePositiveIntegerLessThanOrEqualToMax;
+import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
+import static org.elasticsearch.xpack.inference.common.parser.StringParser.validateStringIsNotNullOrEmpty;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT_TOKENS;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalPositiveInteger;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractRequiredString;
 import static org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceSettingsUtils.MAX_BATCH_SIZE;
+import static org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceSettingsUtils.MAX_BATCH_SIZE_UPPER_BOUND;
 
 public class ElasticInferenceServiceSparseEmbeddingsServiceSettings extends FilteredXContentObject
     implements
@@ -40,37 +51,72 @@ public class ElasticInferenceServiceSparseEmbeddingsServiceSettings extends Filt
 
     public static final String NAME = "elastic_inference_service_sparse_embeddings_service_settings";
 
+    private static final ObjectParser<Builder, ConfigurationParseContext> REQUEST_PARSER = createParser(
+        false,
+        ConfigurationParseContext.REQUEST
+    );
+    private static final ObjectParser<Builder, ConfigurationParseContext> PERSISTENT_PARSER = createParser(
+        true,
+        ConfigurationParseContext.PERSISTENT
+    );
+
     private static final TransportVersion INFERENCE_API_DISABLE_EIS_RATE_LIMITING = TransportVersion.fromName(
         "inference_api_disable_eis_rate_limiting"
     );
+
+    /**
+     * Creates a parser for the sparse embeddings service settings. In the {@link ConfigurationParseContext#REQUEST} context the
+     * {@code rate_limit} field is declared solely to reject it with a validation error, since this service does not permit
+     * user-supplied rate limits; in the {@link ConfigurationParseContext#PERSISTENT} context it is ignored like any other
+     * unknown field, so that previously persisted configurations remain readable.
+     *
+     * @param ignoreUnknownFields whether unknown fields are tolerated; {@code false} for user requests, {@code true} for persisted config
+     * @param context the parse context the returned parser is intended for
+     */
+    public static ObjectParser<Builder, ConfigurationParseContext> createParser(
+        boolean ignoreUnknownFields,
+        ConfigurationParseContext context
+    ) {
+        ObjectParser<Builder, ConfigurationParseContext> parser = new ObjectParser<>(
+            ModelConfigurations.SERVICE_SETTINGS,
+            ignoreUnknownFields,
+            Builder::new
+        );
+
+        parser.declareString(Builder::setModelId, new ParseField(MODEL_ID));
+        parser.declareInt(Builder::setMaxInputTokens, new ParseField(MAX_INPUT_TOKENS));
+        parser.declareInt(Builder::setMaxBatchSize, new ParseField(MAX_BATCH_SIZE));
+        if (context == ConfigurationParseContext.REQUEST) {
+            parser.declareObject(
+                (builder, v) -> builder.rejectRateLimit(),
+                (p, c) -> RateLimitSettings.createParser(false, RateLimitSettings.DISABLED_INSTANCE).apply(p, null),
+                new ParseField(RateLimitSettings.FIELD_NAME)
+            );
+        }
+
+        return parser;
+    }
 
     public static ElasticInferenceServiceSparseEmbeddingsServiceSettings fromMap(
         Map<String, Object> map,
         ConfigurationParseContext context
     ) {
-        ValidationException validationException = new ValidationException();
 
-        String modelId = extractRequiredString(map, MODEL_ID, ModelConfigurations.SERVICE_SETTINGS, validationException);
-        Integer maxInputTokens = extractOptionalPositiveInteger(
-            map,
-            MAX_INPUT_TOKENS,
-            ModelConfigurations.SERVICE_SETTINGS,
-            validationException
-        );
-        Integer maxBatchSize = ElasticInferenceServiceSettingsUtils.parseMaxBatchSize(map, validationException);
+        var parser = context == ConfigurationParseContext.REQUEST ? REQUEST_PARSER : PERSISTENT_PARSER;
 
-        RateLimitSettings.rejectRateLimitFieldForRequestContext(
-            map,
-            ModelConfigurations.SERVICE_SETTINGS,
-            ElasticInferenceService.NAME,
-            TaskType.SPARSE_EMBEDDING,
-            context,
-            validationException
-        );
-
-        validationException.throwIfValidationErrorsExist();
-
-        return new ElasticInferenceServiceSparseEmbeddingsServiceSettings(modelId, maxInputTokens, maxBatchSize);
+        try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, map)) {
+            return parser.apply(xParser, context).build();
+        } catch (XContentParseException e) {
+            if (e.getCause() instanceof ValidationException ve) {
+                throw ve;
+            }
+            if (e.getCause() instanceof IllegalArgumentException iae) {
+                throw new ValidationException().addValidationError(iae.getMessage());
+            }
+            throw e;
+        } catch (IOException e) {
+            throw new ElasticsearchParseException("Failed to parse [{}]", e, ModelConfigurations.SERVICE_SETTINGS);
+        }
     }
 
     private final String modelId;
@@ -184,42 +230,87 @@ public class ElasticInferenceServiceSparseEmbeddingsServiceSettings extends Filt
         return Objects.hash(modelId, maxInputTokens, rateLimitSettings, maxBatchSize);
     }
 
-    private Builder createBuilderWithCopy() {
-        return new Builder(modelId).maxInputTokens(maxInputTokens).maxBatchSize(maxBatchSize);
+    /**
+     * Parses an update request. Only {@code max_batch_size} is mutable; immutable fields (e.g. {@code model_id},
+     * {@code max_input_tokens}) are rejected by the strict parser.
+     */
+    private static class Update {
+
+        private static final ObjectParser<Update, Void> PARSER = new ObjectParser<>(ModelConfigurations.SERVICE_SETTINGS, Update::new);
+
+        private StatefulValue<Integer> maxBatchSize = StatefulValue.undefined();
+
+        static {
+            StatefulValue.declareNullable(PARSER, (update, value) -> update.maxBatchSize = value, p -> {
+                Integer value = p.intValue();
+                validatePositiveIntegerLessThanOrEqualToMax(value, MAX_BATCH_SIZE, MAX_BATCH_SIZE_UPPER_BOUND);
+                return value;
+            }, new ParseField(MAX_BATCH_SIZE), ObjectParser.ValueType.INT_OR_NULL);
+        }
+
+        public ElasticInferenceServiceSparseEmbeddingsServiceSettings mergeInto(
+            ElasticInferenceServiceSparseEmbeddingsServiceSettings existing
+        ) {
+            var updatedMaxBatchSize = applyUpdate(this.maxBatchSize, existing.maxBatchSize());
+            return new ElasticInferenceServiceSparseEmbeddingsServiceSettings(
+                existing.modelId(),
+                existing.maxInputTokens(),
+                updatedMaxBatchSize
+            );
+        }
     }
 
     @Override
-    public ServiceSettings updateServiceSettings(Map<String, Object> serviceSettings) {
-        var validationException = new ValidationException();
-
-        Integer maxBatchSize = ElasticInferenceServiceSettingsUtils.parseMaxBatchSize(serviceSettings, validationException);
-
-        validationException.throwIfValidationErrorsExist();
-
-        return createBuilderWithCopy().maxBatchSize(maxBatchSize).build();
+    public ElasticInferenceServiceSparseEmbeddingsServiceSettings updateServiceSettings(Map<String, Object> serviceSettings) {
+        try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, serviceSettings)) {
+            return Update.PARSER.apply(xParser, null).mergeInto(this);
+        } catch (XContentParseException e) {
+            if (e.getCause() instanceof IllegalArgumentException iae) {
+                throw new ValidationException().addValidationError(iae.getMessage());
+            }
+            throw e;
+        } catch (IOException e) {
+            throw new ElasticsearchParseException("Failed to parse Elastic Inference Sparse Embeddings service settings update", e);
+        }
     }
 
-    private static class Builder {
-        private final String modelId;
+    public static class Builder {
+        private String modelId;
         private Integer maxInputTokens;
         private Integer maxBatchSize;
 
-        Builder(String modelId) {
+        public void setModelId(String modelId) {
             this.modelId = Objects.requireNonNull(modelId);
         }
 
-        Builder maxInputTokens(Integer maxInputTokens) {
+        public void setMaxInputTokens(Integer maxInputTokens) {
+            validatePositiveInteger(maxInputTokens, MAX_INPUT_TOKENS);
             this.maxInputTokens = maxInputTokens;
-            return this;
         }
 
-        Builder maxBatchSize(Integer maxBatchSize) {
+        public void setMaxBatchSize(Integer maxBatchSize) {
+            validatePositiveIntegerLessThanOrEqualToMax(maxBatchSize, MAX_BATCH_SIZE, MAX_BATCH_SIZE_UPPER_BOUND);
             this.maxBatchSize = maxBatchSize;
-            return this;
         }
 
-        ElasticInferenceServiceSparseEmbeddingsServiceSettings build() {
+        public ElasticInferenceServiceSparseEmbeddingsServiceSettings build() {
+            validateStringIsNotNullOrEmpty(modelId, MODEL_ID);
             return new ElasticInferenceServiceSparseEmbeddingsServiceSettings(modelId, maxInputTokens, maxBatchSize);
+        }
+
+        /**
+         * Always throws: declared as the {@code rate_limit} setter on the request parser so that supplying the field produces a
+         * validation error rather than an unknown-field parse error.
+         */
+        public void rejectRateLimit() {
+            throw new ValidationException().addValidationError(
+                Strings.format(
+                    "[%s] rate limit settings are not permitted for service [%s] and task type [%s]",
+                    ModelConfigurations.SERVICE_SETTINGS,
+                    ElasticInferenceService.NAME,
+                    TaskType.SPARSE_EMBEDDING.toString()
+                )
+            );
         }
     }
 }
